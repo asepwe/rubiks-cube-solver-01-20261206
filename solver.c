@@ -15,7 +15,13 @@
 // premoved cube's root lower bound, quick-solved with a small node cap at the shortest
 // phase-1 lengths, and the best twenty keep resumable deep searches that share the parent
 // orientation's endpoint memo. Totals merge the prefix seam exactly.
-// Search budgets count nodes, never the clock, so runs are deterministic.
+// Stage 8 adds a lean exhaustive level enumerator (enumDir): iterative DFS over one
+// phase-1 length with dist1 + corner-ball pruning, exact endpoint lb2 filtering and
+// penultimate ordering, seeded-noise child ordering, and a stack that persists across
+// budget slices so each level enumerates exactly once. The loader drives it with the
+// concentrated allocation, then finishes with enumeration sweeps (L13 breadth caps,
+// L13 completions, capped L14 breadth). Search budgets count nodes, never the clock,
+// so runs are deterministic.
 typedef unsigned char u8;
 typedef unsigned short u16;
 typedef unsigned int u32;
@@ -468,7 +474,7 @@ static void buildPruning(void){
   static const u8 ALL18[18] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17};
   twistSlice = bfsPair(twistMove, 2187, sliceMove, 495, 0, 0, ALL18, 18, 99);
   flipSlice = bfsPair(flipMove, 2048, sliceMove, 495, 0, 0, ALL18, 18, 99);
-  flipTwist = bfsPair(twistMove, 2187, flipMove, 2048, 0, 0, ALL18, 18, 12);
+  flipTwist = bfsPair(twistMove, 2187, flipMove, 2048, 0, 0, ALL18, 18, 99);
   if(cfgUseAbs){
     u8 *dt = bfsSingle(twistMove, 2187, ALL18, 18);
     u8 *df = bfsSingle(flipMove, 2048, ALL18, 18);
@@ -900,6 +906,18 @@ static int cfgLookahead = 2;
 static int cfgPmMax = 4;
 static int cfgPmQuickCap = 6000;
 static int cfgPmDeepN = 20;
+// Stage-8 lean enumeration tunables (setCfg 22..24): penultimate endpoint scan,
+// child ordering by bound, joint (cp,u) ball bound inside the enumerator.
+static int cfgEnumPenult = 1;
+static int cfgEnumOrder = 1;
+static int cfgEnumCU = 0;
+static int cfgEnumFT = 0; // 1: flipTwist in child bound; 0: flipTwist at node entry
+static int cfgEnumNoise = 15; // seeded noise amplitude added to child scores (0/7/15/31)
+static int cfgEnumPenultOrder = 1; // 1: order penultimate children by minLb2; 0: prune only (baseline style)
+static int cfgEnumAbs = 0; // strengthen child dist1 with abstraction tables (needs cfgUseAbs tables)
+static int cfgEnumPack = 0; // packed child rows (tsPack/fsPack) instead of separate lookups
+static int cfgEnumRow = 0; // per-node prune rows (tsMovePrun/fsMovePrun) for child bounds
+static int cfgEnumAbsRem = 0; // apply abstraction bound only when rem1 >= this (0 = always)
 static int bcBuf[512];
 
 static int dist1Of(int twist, int flip, int slice){
@@ -1005,6 +1023,9 @@ struct Dir {
   int lastImpPrefix, lastImpL1;
   int proven, stalledBest, bestFound, minBound;
   u64 nodes; int endpoints;
+  // stage-8 lean enumeration state (stack persists across slices; one level at a time)
+  int enumL1, enumActive, eSp;
+  int eIdx[17];
   // sampling state
   u32 seedBase, seedNow;
   int passSeed, passNextL1, ranThisPass;
@@ -1826,6 +1847,203 @@ static void runDir(Dir *dir, u64 slice){
   else if(allLevelsDone(dir) && dir->retryN == 0) dir->proven = 1;
 }
 
+// ---- stage 8: lean exhaustive level enumeration ----
+// Iterative DFS over one phase-1 length with minimal per-node work: dist1 prune
+// (pair tables plus flipTwist), corner ball bound, exact endpoint lb2 filter and
+// ordering at the last level, optional penultimate scan and joint (cp,u) ball
+// bound. No noise and no re-dives: the stack persists in the Dir across slices,
+// so a level enumerates exactly once and levelDone then means "fully enumerated"
+// (phase-2 retries, if any, are flushed by later enumDir calls). Endpoints go
+// through the same memo + exact phase-2 path as the sampling search.
+static void enumStart(Dir *dir, int L1){
+  dir->enumL1 = L1;
+  dir->enumActive = 1;
+  dir->sTwist[0] = dir->twist0; dir->sFlip[0] = dir->flip0; dir->sSlice[0] = dir->slice0; dir->sCp[0] = dir->cp0;
+  dir->sU1[0] = dir->u10; dir->sU2[0] = dir->u20;
+  dir->sEpc[0] = -1; dir->sSpc[0] = -1; dir->sLb[0] = 0;
+  for(int i = 0; i < 12; i++) dir->epSt[i] = dir->ep0[i];
+  dir->sLast[0] = 6;
+  dir->eIdx[0] = -1;
+  dir->eSp = 1;
+}
+static void enumGenChildren(Dir *dir, int d){
+  int L1 = dir->enumL1;
+  int eb = effBest();
+  int rem1 = L1 - d - 1;
+  int twist = dir->sTwist[d], flip = dir->sFlip[d], slice = dir->sSlice[d], cp = dir->sCp[d];
+  int b = d * 18;
+  const u16 *tm = &twistMove[twist * 18], *fm = &flipMove[flip * 18], *sm = &sliceMove[slice * 18], *cm = &cornerMove[cp * 18];
+  const u16 *u1m = &urtoulMove[dir->sU1[d] * 18], *u2m = &ubtodfMove[dir->sU2[d] * 18];
+  const u8 *lbRow = lvlBound[rem1];
+  const u8 *next = NEXT1[dir->sLast[d]];
+  int nn = NEXT1N[dir->sLast[d]];
+  int cap2 = eb - L1 - 1;
+  const u32 *tpRow = cfgEnumPack ? &tsPack[(twist * 495 + slice) * 18] : 0;
+  const u16 *fpRow = cfgEnumPack ? &fsPack[(flip * 495 + slice) * 18] : 0;
+  const u8 *tsRow = cfgEnumRow ? &tsMovePrun[(twist * 495 + slice) * 18] : 0;
+  const u8 *fsRow = cfgEnumRow ? &fsMovePrun[(flip * 495 + slice) * 18] : 0;
+  u32 seedD = (dir->seedBase ^ (u32)L1 * 40503u) ^ (u32)(d * 0x27D4EB2Fu);
+  int scores[18];
+  int cnt = 0;
+  for(int k = 0; k < nn; k++){
+    int m = next[k];
+    int ct, cf, cs, d1c, v;
+    if(cfgEnumRow){
+      d1c = tsRow[m];
+      if(d1c > rem1) continue;
+      v = fsRow[m]; if(v > d1c) d1c = v;
+      if(d1c > rem1) continue;
+      ct = tm[m]; cf = fm[m]; cs = sm[m];
+    } else if(cfgEnumPack){
+      u32 tp = tpRow[m];
+      d1c = (tp >> 21) & 31;
+      if(d1c > rem1) continue;
+      u16 fp = fpRow[m];
+      v = (fp >> 11) & 31; if(v > d1c) d1c = v;
+      if(d1c > rem1) continue;
+      ct = tp & 4095; cs = (tp >> 12) & 511; cf = fp & 2047;
+    } else {
+      ct = tm[m]; cs = sm[m];
+      d1c = twistSlice[ct * 495 + cs];
+      if(d1c > rem1) continue;
+      cf = fm[m];
+      v = flipSlice[cf * 495 + cs]; if(v > d1c) d1c = v;
+      if(d1c > rem1) continue;
+    }
+    if(cfgEnumAbs && cfgUseAbs && rem1 >= cfgEnumAbsRem){
+      int a1 = absTF[(ct * 2048 + cf) * absKS + dSlice[cs]]; if(a1 > d1c) d1c = a1;
+      if(d1c > rem1) continue;
+      int a2 = absTS[(ct * 495 + cs) * absKF + dFlip[cf]]; if(a2 > d1c) d1c = a2;
+      if(d1c > rem1) continue;
+      int a3 = absFS[(cf * 495 + cs) * absKT + dTwist[ct]]; if(a3 > d1c) d1c = a3;
+      if(d1c > rem1) continue;
+    }
+    if(cfgEnumFT == 1 || (cfgEnumFT == 2 && rem1 <= 4)){
+      v = flipTwist[ct * 2048 + cf]; if(v > d1c) d1c = v;
+      if(d1c > rem1) continue;
+    }
+    int ccp = cm[m];
+    int lb = lbRow[ccp];
+    if(L1 + lb >= eb) continue;
+    int cu1 = 0, cu2 = 0;
+    if(cfgEnumCU && cuBound1){
+      cu1 = u1m[m]; cu2 = u2m[m];
+      if(d + 1 + cuBound1[ccp * 1320 + cu1] >= eb) continue;
+      if(d + 1 + cuBound2[ccp * 1320 + cu2] >= eb) continue;
+    }
+    int cEpcV = -1, cSpcV = -1;
+    int score = lb * 8 + d1c;
+    if(cfgEnumNoise) score += noiseTab[(ct * 31 + cf * 17 + cs * 7 + ccp + (seedD >> 4)) & 4095] & cfgEnumNoise;
+    if(rem1 == 0){
+      if(IN2[m]) continue;
+      const u8 *q = moveEp[m];
+      u8 epC[12];
+      for(int i = 0; i < 12; i++) epC[i] = dir->epSt[d * 12 + q[i]];
+      cEpcV = rankEp8(epC); cSpcV = rankSp4(epC);
+      int lb2 = cornerSlice[ccp * 24 + cSpcV];
+      int lb2e = edgeSlice[cEpcV * 24 + cSpcV]; if(lb2e > lb2) lb2 = lb2e;
+      int tb = dir->prefixLen + L1 + lb2 - (dir->prefixLen ? 2 : 0);
+      if(tb < dir->minBound) dir->minBound = tb;
+      if(dir->parent && tb < dir->parent->minBound) dir->parent->minBound = tb;
+      if(lb2 > cap2) continue;
+      score = lb2 * 8 + lb + (cfgEnumNoise ? (noiseTab[(ct * 31 + cf * 17 + cs * 7 + ccp + (seedD >> 4)) & 4095] & cfgEnumNoise) : 0);
+    } else if(rem1 == 1 && cfgEnumPenult){
+      const u8 *q = moveEp[m];
+      u8 epC[12];
+      for(int i = 0; i < 12; i++) epC[i] = dir->epSt[d * 12 + q[i]];
+      int minLb2 = 99;
+      const u8 *next2 = NEXT1[m / 3];
+      int nn2 = NEXT1N[m / 3];
+      for(int k2 = 0; k2 < nn2; k2++){
+        int m2 = next2[k2];
+        if(IN2[m2]) continue;
+        if(twistMove[ct * 18 + m2] || flipMove[cf * 18 + m2] || sliceMove[cs * 18 + m2]) continue;
+        int gcp = cornerMove[ccp * 18 + m2];
+        const u8 *q2 = moveEp[m2];
+        u8 epG[12];
+        for(int i = 0; i < 12; i++) epG[i] = epC[q2[i]];
+        int gspc = rankSp4(epG);
+        int lb2 = cornerSlice[gcp * 24 + gspc];
+        if(lb2 <= cap2){
+          int gepc = rankEp8(epG);
+          int lb2e = edgeSlice[gepc * 24 + gspc]; if(lb2e > lb2) lb2 = lb2e;
+        }
+        if(lb2 < minLb2) minLb2 = lb2;
+        if(minLb2 <= cap2) break;
+      }
+      if(minLb2 > cap2) continue;
+      if(cfgEnumPenultOrder) score = minLb2 * 8 + lb + (cfgEnumNoise ? (noiseTab[(ct * 31 + cf * 17 + cs * 7 + ccp + (seedD >> 4)) & 4095] & cfgEnumNoise) : 0);
+    }
+    int j = b + cnt;
+    dir->cMv[j] = m; dir->cTw[j] = ct; dir->cFl[j] = cf; dir->cSl[j] = cs; dir->cCp[j] = ccp;
+    dir->cU1[j] = cu1; dir->cU2[j] = cu2; dir->cLb[j] = lb;
+    dir->cEpc[j] = cEpcV; dir->cSpc[j] = cSpcV;
+    scores[cnt] = score;
+    cnt++;
+  }
+  dir->sCnt[d] = cnt;
+  if(cfgEnumOrder){
+    int ord[18];
+    for(int i = 0; i < cnt; i++) ord[i] = i;
+    for(int i = 1; i < cnt; i++){
+      int v2 = ord[i], sv = scores[v2], j = i - 1;
+      while(j >= 0 && scores[ord[j]] > sv){ ord[j + 1] = ord[j]; j--; }
+      ord[j + 1] = v2;
+    }
+    for(int i = 0; i < cnt; i++) dir->cOrd[b + i] = ord[i];
+  } else {
+    for(int i = 0; i < cnt; i++) dir->cOrd[b + i] = i;
+  }
+  dir->eIdx[d] = 0;
+}
+static void runEnumSlice(Dir *dir){
+  int L1 = dir->enumL1;
+  while(dir->eSp > 0){
+    int d = dir->eSp - 1;
+    if(dir->eIdx[d] == -1){
+      if(nodeClock >= sliceEnd){ sliceAbort = 1; return; }
+      nodeClock++;
+      statP1++;
+      dir->p1Nodes++;
+      dir->lvlNodes[L1]++;
+      int rem = L1 - d;
+      if(rem == 0){
+        dir->lvlEp[L1]++;
+        handleEndpoint(dir, d);
+        dir->eSp--;
+        if(sliceAbort) return;
+        continue;
+      }
+      if(L1 + dir->sLb[d] >= effBest()){ dir->eSp--; continue; }
+      if(cfgEnumFT != 1 && cfgEnumFT != 3 && flipTwist[dir->sTwist[d] * 2048 + dir->sFlip[d]] > rem){ dir->eSp--; continue; }
+      enumGenChildren(dir, d);
+      if(dir->sCnt[d] == 0) dir->eSp--;
+      continue;
+    }
+    if(dir->eIdx[d] < dir->sCnt[d]){
+      int b = d * 18;
+      int k = dir->cOrd[b + dir->eIdx[d]++];
+      int nd = d + 1;
+      dir->path[d] = dir->cMv[b + k];
+      dir->sTwist[nd] = dir->cTw[b + k]; dir->sFlip[nd] = dir->cFl[b + k]; dir->sSlice[nd] = dir->cSl[b + k];
+      dir->sCp[nd] = dir->cCp[b + k]; dir->sU1[nd] = dir->cU1[b + k]; dir->sU2[nd] = dir->cU2[b + k];
+      dir->sLb[nd] = dir->cLb[b + k];
+      dir->sEpc[nd] = dir->cEpc[b + k]; dir->sSpc[nd] = dir->cSpc[b + k];
+      {
+        const u8 *q = moveEp[dir->cMv[b + k]];
+        for(int i = 0; i < 12; i++) dir->epSt[nd * 12 + i] = dir->epSt[d * 12 + q[i]];
+      }
+      dir->sLast[nd] = dir->cMv[b + k] / 3;
+      dir->eIdx[nd] = -1;
+      dir->eSp++;
+      continue;
+    }
+    dir->eSp--;
+  }
+  dir->enumActive = 0;
+  dir->levelDone[L1] = 1;
+}
+
 // ---- cube parsing and slot setup ----
 static void parseCubie(const u8 *s, u8 *cp, u8 *co, u8 *ep, u8 *eo){
   for(int i = 0; i < 8; i++){
@@ -2138,6 +2356,16 @@ __attribute__((export_name("setCfg"))) void setCfg(int idx, int v){
     case 19: cfgUseJB = v; break;
     case 20: cfgUseCU = v; break;
     case 21: cfgUseAbs = v; break;
+    case 22: cfgEnumPenult = v; break;
+    case 23: cfgEnumOrder = v; break;
+    case 24: cfgEnumCU = v; break;
+    case 25: cfgEnumFT = v; break;
+    case 26: cfgEnumNoise = v; break;
+    case 27: cfgEnumPenultOrder = v; break;
+    case 28: cfgEnumAbs = v; break;
+    case 29: cfgEnumPack = v; break;
+    case 30: cfgEnumRow = v; break;
+    case 31: cfgEnumAbsRem = v; break;
   }
 }
 __attribute__((export_name("setOrderMode"))) void setOrderMode(int m){ cfgOrder = m; }
@@ -2170,6 +2398,35 @@ __attribute__((export_name("solveDir"))) int solveDir(int slot, int di, int budg
   bestLenRun = bestLen;
   runDir(&sl->dirs[di], (u64)budget);
   if(sl->dirs[0].proven && sl->dirs[1].proven) sl->proven = 1;
+  return exportBest(sl, bestLen);
+}
+// Stage 8: lean exhaustive enumeration of one phase-1 length under a node budget.
+// Resumable across calls; levelDone[L1] reports full enumeration. Returns the
+// slot's best length when this call improved it below bestLen, else -1.
+__attribute__((export_name("enumDir"))) int enumDir(int slot, int di, int L1, int budget, int bestLen){
+  Slot *sl = &slots[slot];
+  Dir *dir = &sl->dirs[di];
+  curSlot = sl;
+  curDir = dir;
+  bestLenRun = bestLen;
+  recPrefix = dir->prefix; recPrefixLen = dir->prefixLen;
+  sliceEnd = nodeClock + (u64)budget;
+  sliceAbort = 0;
+  p2Subcap = cfgP2Subcap;
+  u64 start = nodeClock;
+  if(L1 < 0 || L1 > 16) return exportBest(sl, bestLen);
+  if(!dir->levelDone[L1] && (L1 < dir->d1min || L1 >= effBest() || (L1 == 0 && (dir->twist0 | dir->flip0 | dir->slice0)))){
+    dir->levelDone[L1] = 1;
+    return exportBest(sl, bestLen);
+  }
+  processRetries(dir);
+  if(!sliceAbort && !dir->levelDone[L1]){
+    if(!dir->enumActive || dir->enumL1 != L1) enumStart(dir, L1);
+    runEnumSlice(dir);
+  }
+  dir->nodes += nodeClock - start;
+  curSlot->nodes += nodeClock - start;
+  if(dir->lbRoot >= effBest()) dir->proven = 1;
   return exportBest(sl, bestLen);
 }
 // Premove phase of one direction: generate ranked prefix candidates, quick-solve them in
