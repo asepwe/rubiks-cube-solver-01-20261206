@@ -12,7 +12,7 @@ const DEBUG = DEBUG_ON ? (...a) => console.error(...a) : () => {};
 const T0 = DEBUG_ON ? Date.now() : 0;
 const lap = (label) => { if (DEBUG_ON) console.error(label, ((Date.now() - T0) / 1000).toFixed(2) + 's'); };
 
-const GLOBAL_BUDGET = parseInt(process.env.RUBIK_BUDGET ?? '', 10) || 160000000;
+const GLOBAL_BUDGET = parseInt(process.env.RUBIK_BUDGET ?? '', 10) || 90000000;
 const A_FRAC = parseFloat(process.env.RUBIK_AFRAC ?? '') || 0.12;
 
 // ---- whole-cube rotations (three axes) ----
@@ -84,6 +84,7 @@ lap('corner PDB');
 W.initEdgePDB();
 lap('edge PDB');
 const mitmCount = W.initMitm();
+W.setOrderMode(parseInt(process.env.RUBIK_ORDER ?? '', 10) || 0);
 lap('mitm ' + mitmCount);
 DEBUG('wasm memory MB', (W.memory.buffer.byteLength / 1048576).toFixed(0));
 

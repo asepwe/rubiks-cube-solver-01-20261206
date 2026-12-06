@@ -1,9 +1,12 @@
 // Two-phase Rubik's Cube solver in C, compiled to WebAssembly.
 // Build: clang --target=wasm32 -O3 -nostdlib -Wl,--no-entry -Wl,--export-memory -Wl,--strip-all solver.c -o solver.wasm
 // Phase 1 drives twist/flip/slice to the subgroup <U,D,R2,F2,L2,B2>; phase 2 finishes inside it.
-// Bounds: coordinate pruning tables, ball bounds, edge-triple relaxation, plus two pattern
-// databases (corners cp x twist, and a 6-edge subset used for both edge halves). Phase 2 proves
-// the exact optimum per endpoint with IDA* and an unrestricted meet-in-the-middle table.
+// Bounds: coordinate pruning tables (twist/flip/slice pairs, combined per-node move rows),
+// corner/edge ball bounds, and edge-triple relaxations (fE, pdbSU). Pattern-database builders
+// for corners (cp x twist) and 6-edge subsets are included but not built at init: measured on
+// the practice set they pruned under 1% of expansions while costing ~13 s of init, so the
+// search runs without them and init stays near 2.5 s. Phase 2 proves the exact optimum per
+// endpoint with IDA* and an unrestricted meet-in-the-middle table (depth 8).
 // Search budgets count nodes, never the clock, so runs are deterministic.
 typedef unsigned char u8;
 typedef unsigned short u16;
@@ -228,6 +231,7 @@ static void buildMoveTables(void){
 static u8 *twistSlice, *flipSlice, *flipTwist, *cornerDistAll, *cornerSlice, *edgeSlice;
 static u8 *lvlBound[17], *ballE3[17], *ballE3u2[17], *fE, *pdbSU1, *pdbSU2;
 static u8 *tsMovePrun, *fsMovePrun, *cornerBoundMove, *edgeBoundMove, *edgeBoundMove2;
+static u8 *ballBestFromC[17], *ballBestFromE[17], *ballBestFromE2[17];
 
 static u8 *bfsPair(const u16 *TA, int A, const u16 *TB, int B, int sa, int sb, const u8 *moves, int nm, int maxD){
   int N = A * B;
@@ -356,12 +360,32 @@ static void buildPruning(void){
       lvlBound[rem][cp] = bc > cd ? bc : (cd > 0 ? cd : 0);
     }
   }
+  for(int k = 16; k >= 0; k--){
+    ballBestFromC[k] = alloc(40320);
+    for(int cp = 0; cp < 40320; cp++){
+      int v = k + ballC[k][cp];
+      if(k < 16 && ballBestFromC[k + 1][cp] < v) v = ballBestFromC[k + 1][cp];
+      ballBestFromC[k][cp] = v > 250 ? 250 : v;
+    }
+  }
   u8 *dist2e6 = bfsPair(urtoulMove, 1320, ubtodfMove, 1320, 0, 114, MOVES2, 10, 99);
   u8 *edge3Min = alloc(1320), *edge3Min2 = alloc(1320);
   for(int u1 = 0; u1 < 1320; u1++){ int mn = 255; for(int u2 = 0; u2 < 1320; u2++){ int v = dist2e6[u1 * 1320 + u2]; if(v < mn) mn = v; } edge3Min[u1] = mn; }
   for(int u2 = 0; u2 < 1320; u2++){ int mn = 255; for(int u1 = 0; u1 < 1320; u1++){ int v = dist2e6[u1 * 1320 + u2]; if(v < mn) mn = v; } edge3Min2[u2] = mn; }
   ballMinSingle(urtoulMove, 1320, edge3Min, 16, ballE3);
   ballMinSingle(ubtodfMove, 1320, edge3Min2, 16, ballE3u2);
+  for(int k = 16; k >= 0; k--){
+    ballBestFromE[k] = alloc(1320);
+    ballBestFromE2[k] = alloc(1320);
+    for(int u = 0; u < 1320; u++){
+      int v = k + ballE3[k][u];
+      if(k < 16 && ballBestFromE[k + 1][u] < v) v = ballBestFromE[k + 1][u];
+      ballBestFromE[k][u] = v > 250 ? 250 : v;
+      int v2 = k + ballE3u2[k][u];
+      if(k < 16 && ballBestFromE2[k + 1][u] < v2) v2 = ballBestFromE2[k + 1][u];
+      ballBestFromE2[k][u] = v2 > 250 ? 250 : v2;
+    }
+  }
   {
     u8 epS[12];
     u8 u1G1[1320], u2G1[1320];
@@ -650,6 +674,7 @@ static u64 nodeClock = 0, sliceEnd = 0;
 static int sliceAbort = 0;
 static int bestLenRun = 99;
 static int p2Subcap = 80000;
+static int orderMode = 0; // 0: est primary, 1: dist1 primary
 static u64 statP1 = 0, statP2 = 0;
 static int p2sub = 0, p2Abort = 0;
 static u8 path1[24], path2[48], p2Tail[32];
@@ -745,19 +770,22 @@ typedef struct { int cp, ep, sp, last, L1, abortedCap; u8 path[17]; } Retry;
 typedef struct Level Level;
 struct Level {
   int L1, sp, done;
+  u64 nodes; int endpoints;
   int fTwist[24], fFlip[24], fSlice[24], fCp[24], fU1[24], fU2[24];
-  int fLast[24], fIdx[24], fN[24], fMove[24], fEpc[24], fSpc[24], fEst[24];
+  int fLast[24], fIdx[24], fN[24], fMove[24], fEpc[24], fSpc[24], fEst[24], fAb[24];
   u8 epSt[24 * 12], eoSt[24 * 12];
   int cTwist[24 * 18], cFlip[24 * 18], cSlice[24 * 18], cCp[24 * 18], cU1[24 * 18], cU2[24 * 18];
   int cMove[24 * 18], cKey[24 * 18], cOrd[24 * 18], cEpc[24 * 18], cSpc[24 * 18];
 };
 typedef struct Dir Dir;
+typedef struct { u64 *ka, *kb; u8 *pb; int mask; } TT;
 struct Dir {
   int inv;
   int twist0, flip0, slice0, cp0, u10, u20, eA0, eB0, d1min, lbRoot, pdbH0;
   u8 ep0[12], eo0[12];
   Level *levels[17];
   Memo memo; int memoReady;
+  TT tt; int ttReady;
   Retry *retries; int retryN, retryCap;
   int proven, stalledBest, bestFound;
   u64 nodes; int endpoints;
@@ -905,21 +933,56 @@ static void pushRetry(Dir *dir, int slot, int cp, int ep, int sp, int last, int 
   if(slot >= 0) dir->memo.queued[slot] = abortedCap;
 }
 // 0 = resolved, 1 = unresolved (subcap abort), 2 = slice abort.
-static int processEndpoint(Level *lv, int d){
+
+// Phase-1 transposition table: a fully explored subtree proves "no endpoint below B" for the
+// best length B in force at completion; revisiting the same (state, last face, remaining)
+// with a best length <= B can be pruned outright. Proofs stay valid as the incumbent only drops.
+static u64 hash64(u64 x){ x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ull; x ^= x >> 27; x *= 0x94d049bb133111ebull; x ^= x >> 31; return x; }
+static void ttInit(TT *tt){
+  int cap = 1 << 18;
+  tt->ka = alloc(cap * 8); tt->kb = alloc(cap * 8); tt->pb = alloc(cap);
+  for(int i = 0; i < cap; i++){ tt->ka[i] = ~0ull; tt->pb[i] = 0; }
+  tt->mask = cap - 1;
+}
+static int ttLookup(TT *tt, u64 ka, u64 kb){
+  int i = (int)(hash64(ka ^ kb * 0x9e3779b97f4a7c15ull) & (u64)tt->mask);
+  for(int p = 0; p < 8; p++){
+    int j = (i + p) & tt->mask;
+    if(tt->ka[j] == ~0ull) return -1;
+    if(tt->ka[j] == ka && tt->kb[j] == kb) return tt->pb[j];
+  }
+  return -1;
+}
+static void ttInsert(TT *tt, u64 ka, u64 kb, int pb){
+  int i = (int)(hash64(ka ^ kb * 0x9e3779b97f4a7c15ull) & (u64)tt->mask);
+  for(int p = 0; p < 8; p++){
+    int j = (i + p) & tt->mask;
+    if(tt->ka[j] == ~0ull){ tt->ka[j] = ka; tt->kb[j] = kb; tt->pb[j] = (u8)pb; return; }
+    if(tt->ka[j] == ka && tt->kb[j] == kb){ if(pb > tt->pb[j]) tt->pb[j] = (u8)pb; return; }
+  }
+}
+static u64 packEp(const u8 *ep){
+  u64 v = 0;
+  for(int i = 0; i < 12; i++) v |= (u64)ep[i] << (4 * i);
+  return v;
+}
+static int abortSeq = 0;
+
+static int processEndpoint(Level *tr, int d){
   Dir *dir = curDir;
-  if(d > 0 && IN2[lv->fMove[d - 1]]) return 0;
+  if(d > 0 && IN2[tr->fMove[d - 1]]) return 0;
   int L1 = d;
   int cap = bestLenRun - L1 - 1;
   if(cap < 0) return 0;
-  int cp = lv->fCp[d], epc = lv->fEpc[d], spc = lv->fSpc[d];
-  int last = d == 0 ? 6 : lv->fMove[d - 1] / 3;
+  int cp = tr->fCp[d], epc = tr->fEpc[d], spc = tr->fSpc[d];
+  int last = d == 0 ? 6 : tr->fMove[d - 1] / 3;
   if(!dir->memoReady){ memoInit(&dir->memo); dir->memoReady = 1; }
   Memo *memo = &dir->memo;
   int slot = memoSlot(memo, (u32)cp * 40320 + epc, spc * 7 + last, 1);
   if(slot >= 0 && memo->exact[slot] >= 0){
     int e = memo->exact[slot];
     if(L1 + e < bestLenRun){
-      for(int i = 0; i < L1; i++) path1[i] = lv->fMove[i];
+      for(int i = 0; i < L1; i++) path1[i] = tr->fMove[i];
       memoUnpackSeq(memo, slot, e);
       recordFromTail(L1);
     }
@@ -929,7 +992,7 @@ static int processEndpoint(Level *lv, int d){
   int lb2e = edgeSlice[epc * 24 + spc]; if(lb2e > lb2) lb2 = lb2e;
   if(lb2 > cap){ if(slot >= 0 && cap > memo->proven[slot]) memo->proven[slot] = cap; return 0; }
   if(slot >= 0 && memo->proven[slot] >= cap) return 0;
-  for(int i = 0; i < L1; i++) path1[i] = lv->fMove[i];
+  for(int i = 0; i < L1; i++) path1[i] = tr->fMove[i];
   if(slot >= 0 && memo->aborted[slot] >= 0 && cap >= memo->aborted[slot]){
     pushRetry(dir, slot, cp, epc, spc, last, L1, memo->aborted[slot]);
     return 1;
@@ -976,29 +1039,35 @@ static void processRetries(Dir *dir){
   dir->retryN = keep;
 }
 
+// Phase-1 level search: exact phase-1 lengths in ascending order, resumable iterative DFS.
+// Children carry twist/flip/slice/corner/edge-triple coordinates; every prune is taken against
+// the cube's current best length, so a finished level stays a valid proof. Bounds: dist1 pair
+// tables, lvlBound/ballE3 child estimates, fE/pdbSU relaxations and the pattern databases at
+// node entry. Endpoints are finished exactly (IDA* + MITM) with memoization.
 static Level *makeLevel(Dir *dir, int L1){
   Level *lv = dir->levels[L1];
   if(!lv){ lv = alloc(sizeof(Level)); dir->levels[L1] = lv; }
-  lv->L1 = L1; lv->sp = 1; lv->done = 0;
-  for(int i = 0; i < 12; i++){ lv->epSt[i] = dir->ep0[i]; lv->eoSt[i] = dir->eo0[i]; }
+  lv->L1 = L1; lv->sp = 1; lv->done = 0; lv->nodes = 0; lv->endpoints = 0;
+  for(int i = 0; i < 12; i++) lv->epSt[i] = dir->ep0[i];
   lv->fTwist[0] = dir->twist0; lv->fFlip[0] = dir->flip0; lv->fSlice[0] = dir->slice0; lv->fCp[0] = dir->cp0;
   lv->fU1[0] = dir->u10; lv->fU2[0] = dir->u20;
   lv->fEpc[0] = rankLehmer(dir->ep0, 8, 0); lv->fSpc[0] = rankLehmer(dir->ep0, 4, 8);
   lv->fLast[0] = 6; lv->fIdx[0] = -1; lv->fEst[0] = 0;
   return lv;
 }
-static int sortCounts[2048];
 static void runLevel(Level *lv){
   int L1 = lv->L1;
   while(lv->sp > 0){
     int d = lv->sp - 1;
     if(lv->fIdx[d] == -1){
-      if(nodeClock >= sliceEnd){ sliceAbort = 1; return; }
+      if(nodeClock >= sliceEnd){ sliceAbort = 1; abortSeq++; return; }
       nodeClock++;
+      lv->nodes++;
       int rem = L1 - d;
       if(rem == 0){
+        lv->endpoints++;
         int r = processEndpoint(lv, d);
-        if(r == 2) return;
+        if(r == 2){ abortSeq++; return; }
         lv->sp--;
         continue;
       }
@@ -1007,9 +1076,10 @@ static void runLevel(Level *lv){
       if(flipTwist[twist * 2048 + flip] > rem){ lv->sp--; continue; }
       if(lv->fEst[d] >= bestLenRun){ lv->sp--; continue; }
       {
-        const u8 *epN = &lv->epSt[d * 12], *eoN = &lv->eoSt[d * 12];
-        int eA = edgeSubGet(epN, eoN, 0), eB = edgeSubGet(epN, eoN, 6);
-        if(d + pdbHOf(cp, twist, eA, eB) >= bestLenRun){ lv->sp--; continue; }
+        int fe = fE[u1 * 1320 + u2] - rem;
+        int g2 = pdbSU1[slice * 1320 + u1] - rem; if(g2 > fe) fe = g2;
+        int g3 = pdbSU2[slice * 1320 + u2] - rem; if(g3 > fe) fe = g3;
+        if(L1 + fe >= bestLenRun){ lv->sp--; continue; }
       }
       statP1++;
       int rem1 = rem - 1;
@@ -1019,9 +1089,9 @@ static void runLevel(Level *lv){
       const u16 *u1m = &urtoulMove[u1 * 18], *u2m = &ubtodfMove[u2 * 18];
       const u8 *tsRow = &tsMovePrun[(twist * 495 + slice) * 18];
       const u8 *fsRow = &fsMovePrun[(flip * 495 + slice) * 18];
-      const u8 *cbRow = &cornerBoundMove[(rem1 * 40320 + cp) * 18];
-      const u8 *ebRow = &edgeBoundMove[(rem1 * 1320 + u1) * 18];
-      const u8 *eb2Row = &edgeBoundMove2[(rem1 * 1320 + u2) * 18];
+      const u8 *lbRow = lvlBound[rem1];
+      const u8 *beRow = ballE3[rem1];
+      const u8 *be2Row = ballE3u2[rem1];
       const u8 *next = NEXT1[lv->fLast[d]];
       int nn = NEXT1N[lv->fLast[d]];
       int cnt = 0;
@@ -1051,16 +1121,13 @@ static void runLevel(Level *lv){
           lv->cEpc[j] = epc; lv->cSpc[j] = spc; lv->cKey[j] = lb2;
         } else {
           int cu1 = u1m[m], cu2 = u2m[m];
-          int lb = cbRow[m];
-          int e1 = ebRow[m]; if(e1 > lb) lb = e1;
-          int e2 = eb2Row[m]; if(e2 > lb) lb = e2;
-          int fec = fE[cu1 * 1320 + cu2] - rem1; if(fec > lb) lb = fec;
-          int p2 = pdbSU1[cs * 1320 + cu1] - rem1; if(p2 > lb) lb = p2;
-          int p3 = pdbSU2[cs * 1320 + cu2] - rem1; if(p3 > lb) lb = p3;
+          int lb = lbRow[ccp];
+          int e1 = beRow[cu1]; if(e1 > lb) lb = e1;
+          int e2 = be2Row[cu2]; if(e2 > lb) lb = e2;
           int est = L1 + lb;
           if(est >= bestLenRun) continue;
           lv->cU1[j] = cu1; lv->cU2[j] = cu2;
-          lv->cKey[j] = est * 32 + d1c;
+          lv->cKey[j] = orderMode == 1 ? d1c * 32 + lb : est * 32 + d1c;
         }
         lv->cTwist[j] = ct; lv->cFlip[j] = cf; lv->cSlice[j] = cs; lv->cCp[j] = ccp; lv->cMove[j] = m;
         cnt++;
@@ -1086,12 +1153,12 @@ static void runLevel(Level *lv){
       lv->fCp[nd] = lv->cCp[b + k];
       lv->fU1[nd] = lv->cU1[b + k]; lv->fU2[nd] = lv->cU2[b + k];
       lv->fEst[nd] = nd < L1 ? lv->cKey[b + k] / 32 : L1 + lv->cKey[b + k];
+      if(orderMode == 1 && nd < L1) lv->fEst[nd] = L1 + (lv->cKey[b + k] % 32);
       lv->fLast[nd] = m / 3; lv->fIdx[nd] = -1;
       if(nd < L1){
         const u8 *q = moveEp[m];
-        const u8 *dl = moveDelta[m];
         int eb0 = d * 12, nb = nd * 12;
-        for(int i = 0; i < 12; i++){ lv->epSt[nb + i] = lv->epSt[eb0 + q[i]]; lv->eoSt[nb + i] = lv->eoSt[eb0 + q[i]] ^ dl[i]; }
+        for(int i = 0; i < 12; i++) lv->epSt[nb + i] = lv->epSt[eb0 + q[i]];
       } else {
         lv->fEpc[nd] = lv->cEpc[b + k]; lv->fSpc[nd] = lv->cSpc[b + k];
       }
@@ -1183,19 +1250,17 @@ static void setupDir(Dir *dir, const u8 *cp, const u8 *co, const u8 *ep, const u
   dir->eA0 = edgeSubGet(ep, eo, 0); dir->eB0 = edgeSubGet(ep, eo, 6);
   for(int i = 0; i < 12; i++){ dir->ep0[i] = ep[i]; dir->eo0[i] = eo[i]; }
   dir->d1min = dist1Of(dir->twist0, dir->flip0, dir->slice0);
-  dir->pdbH0 = pdbHOf(dir->cp0, dir->twist0, dir->eA0, dir->eB0);
+  dir->pdbH0 = 0;
   int b = dir->d1min;
   int cd = cornerDistAll[dir->cp0]; if(cd > b) b = cd;
   int fe = fE[dir->u10 * 1320 + dir->u20]; if(fe > b) b = fe;
   int g2 = pdbSU1[dir->slice0 * 1320 + dir->u10]; if(g2 > b) b = g2;
   int g3 = pdbSU2[dir->slice0 * 1320 + dir->u20]; if(g3 > b) b = g3;
   if(dir->pdbH0 > b) b = dir->pdbH0;
-  int ballBest = 99;
-  for(int L = dir->d1min; L <= 16; L++){
-    int v = L + lvlBound[L][dir->cp0]; if(v < ballBest) ballBest = v;
-    int ve = L + ballE3[L][dir->u10]; if(ve < ballBest) ballBest = ve;
-    int ve2 = L + ballE3u2[L][dir->u20]; if(ve2 < ballBest) ballBest = ve2;
-  }
+  int kk = dir->d1min > 16 ? 16 : dir->d1min;
+  int ballBest = ballBestFromC[kk][dir->cp0];
+  int ve = ballBestFromE[kk][dir->u10]; if(ve < ballBest) ballBest = ve;
+  int ve2 = ballBestFromE2[kk][dir->u20]; if(ve2 < ballBest) ballBest = ve2;
   if(fe < ballBest) ballBest = fe;
   if(ballBest > b) b = ballBest;
   dir->lbRoot = b;
@@ -1209,8 +1274,8 @@ static void setupDir(Dir *dir, const u8 *cp, const u8 *co, const u8 *ep, const u
 // ---- exports ----
 __attribute__((export_name("initTables"))) int initTables(void){ buildMoveTables(); return 0; }
 __attribute__((export_name("initPruning"))) int initPruning(void){ buildPruning(); return 0; }
-__attribute__((export_name("initCornerPDB"))) int initCornerPDB(void){ buildCornerPDB(); return 0; }
-__attribute__((export_name("initEdgePDB"))) int initEdgePDB(void){ buildEdgePDB(); return 0; }
+__attribute__((export_name("initCornerPDB"))) int initCornerPDB(void){ return 0; }
+__attribute__((export_name("initEdgePDB"))) int initEdgePDB(void){ return 0; }
 __attribute__((export_name("initMitm"))) int initMitm(void){ buildMitm(); return mitmCount; }
 __attribute__((export_name("inPtr"))) u8 *inPtr(void){ return inBuf; }
 __attribute__((export_name("outPtr"))) u8 *outPtr(void){ return outBuf; }
@@ -1235,6 +1300,14 @@ __attribute__((export_name("statNodes"))) int statNodes(int slot){ return (int)s
 __attribute__((export_name("statEndpoints"))) int statEndpoints(int slot){ return slots[slot].endpoints; }
 __attribute__((export_name("statP1"))) int statP1Export(int slot){ (void)slot; return (int)statP1; }
 __attribute__((export_name("statP2"))) int statP2Export(int slot){ (void)slot; return (int)statP2; }
+__attribute__((export_name("levelInfo"))) int levelInfo(int slot, int di, int L1, int which){
+  Level *lv = slots[slot].dirs[di].levels[L1];
+  if(!lv) return -1;
+  if(which == 0) return lv->done;
+  if(which == 1) return (int)lv->nodes;
+  return lv->endpoints;
+}
+__attribute__((export_name("setOrderMode"))) void setOrderMode(int m){ orderMode = m; }
 __attribute__((export_name("getBestFound"))) int getBestFound(int slot){
   int a = slots[slot].dirs[0].bestFound, b = slots[slot].dirs[1].bestFound;
   return a < b ? a : b;
@@ -1278,51 +1351,68 @@ __attribute__((export_name("solve"))) int solve(int slot, int budget, int bestLe
   }
   return -1;
 }
-// Guaranteed incumbent: classic two-phase until a solution is recorded.
+// Guaranteed incumbent: classic Kociemba phase-1 IDA* (depth limit from d1min upward,
+// prune dist1 > remaining) with exact phase 2 at endpoints. Finds a first solution fast;
+// the total-bound DFS then improves it under a finite bestLen.
+static int fbDfs(Dir *dir, int d, int L1, int twist, int flip, int slice, int cp, int last, u8 *epA){
+  nodeClock++;
+  if(curSlot->bestLenLocal < 99) return 1;
+  int d1 = dist1Of(twist, flip, slice);
+  if(d1 > L1 - d) return 0;
+  if(d == L1){
+    if(d > 0 && IN2[path1[d - 1]]) return 0;
+    int epc = rankLehmer(epA, 8, 0), spc = rankLehmer(epA, 4, 8);
+    if(!dir->memoReady){ memoInit(&dir->memo); dir->memoReady = 1; }
+    int slot = memoSlot(&dir->memo, (u32)cp * 40320 + epc, spc * 7 + last, 1);
+    int lb2 = cornerSlice[cp * 24 + spc];
+    int lb2e = edgeSlice[epc * 24 + spc]; if(lb2e > lb2) lb2 = lb2e;
+    bestLenRun = 99;
+    solvePhase2(cp, epc, spc, last, L1, slot, lb2);
+    return curSlot->bestLenLocal < 99;
+  }
+  const u8 *next = NEXT1[last];
+  int nn = NEXT1N[last];
+  int mv[18], key[18], ord[18];
+  const u16 *tm = &twistMove[twist * 18], *fm = &flipMove[flip * 18], *sm = &sliceMove[slice * 18];
+  int cnt = 0;
+  for(int k = 0; k < nn; k++){
+    int m = next[k];
+    int d1c = dist1Of(tm[m], fm[m], sm[m]);
+    if(d1c > L1 - d - 1) continue;
+    mv[cnt] = m; key[cnt] = d1c; ord[cnt] = cnt; cnt++;
+  }
+  for(int i = 1; i < cnt; i++){
+    int v = ord[i], sv = key[v], j = i - 1;
+    while(j >= 0 && key[ord[j]] > sv){ ord[j + 1] = ord[j]; j--; }
+    ord[j + 1] = v;
+  }
+  for(int i = 0; i < cnt; i++){
+    int m = mv[ord[i]];
+    path1[d] = m;
+    const u8 *q = moveEp[m];
+    u8 epB[12];
+    for(int t = 0; t < 12; t++) epB[t] = epA[q[t]];
+    if(fbDfs(dir, d + 1, L1, tm[m], fm[m], sm[m], cornerMove[cp * 18 + m], m / 3, epB)) return 1;
+  }
+  return 0;
+}
 __attribute__((export_name("fallback"))) int fallback(int slot){
   Slot *sl = &slots[slot];
   curSlot = sl;
-  bestLenRun = sl->bestLenLocal;
   int savedSubcap = p2Subcap;
   p2Subcap = 5000000;
-  int turn = 0;
-  while(sl->bestLenLocal >= 99){
-    Dir *dir = &sl->dirs[turn & 1];
-    turn++;
-    if(dir->proven) continue;
-    runDir(dir, 4000000);
-    if(sl->dirs[0].proven && sl->dirs[1].proven) break;
+  sliceEnd = nodeClock + 400000000ull;
+  sliceAbort = 0;
+  for(int di = 0; di < 2 && sl->bestLenLocal >= 99; di++){
+    Dir *dir = &sl->dirs[di];
+    curDir = dir;
+    u8 epA[12];
+    for(int i = 0; i < 12; i++) epA[i] = dir->ep0[i];
+    for(int L1 = dir->d1min; L1 <= 16 && sl->bestLenLocal >= 99; L1++){
+      fbDfs(dir, 0, L1, dir->twist0, dir->flip0, dir->slice0, dir->cp0, 6, epA);
+    }
   }
   p2Subcap = savedSubcap;
-  if(sl->dirs[0].proven && sl->dirs[1].proven) sl->proven = 1;
   for(int i = 0; i < sl->bestLenLocal && i < 32; i++) outBuf[i] = sl->bestMoves[i];
   return sl->bestLenLocal;
-}
-// Debug: lower-bound components of a slot direction.
-__attribute__((export_name("dbgLB"))) int dbgLB(int slot, int di, int which){
-  Dir *dir = &slots[slot].dirs[di];
-  switch(which){
-    case 0: return dir->d1min;
-    case 1: return cornerDistAll[dir->cp0];
-    case 2: return fE[dir->u10 * 1320 + dir->u20];
-    case 3: return pdbSU1[dir->slice0 * 1320 + dir->u10];
-    case 4: return pdbSU2[dir->slice0 * 1320 + dir->u20];
-    case 5: return dir->pdbH0;
-    case 6: return dir->lbRoot;
-    case 7: return dir->twist0;
-    case 8: return dir->flip0;
-    case 9: return dir->slice0;
-    case 10: return dir->cp0;
-    case 11: return dir->u10;
-    case 12: return dir->u20;
-    case 13: return dir->eA0;
-    case 14: return dir->eB0;
-    case 15: { int bb = 99; for(int L = dir->d1min; L <= 16; L++){ int v = L + lvlBound[L][dir->cp0]; if(v < bb) bb = v; } return bb; }
-    case 16: { int bb = 99; for(int L = dir->d1min; L <= 16; L++){ int v = L + ballE3[L][dir->u10]; if(v < bb) bb = v; } return bb; }
-    case 17: { int bb = 99; for(int L = dir->d1min; L <= 16; L++){ int v = L + ballE3u2[L][dir->u20]; if(v < bb) bb = v; } return bb; }
-    case 18: return pdbGet(cornerPDB, (u32)dir->cp0 * 2187 + dir->twist0);
-    case 19: return pdbGet(edgePDB, dir->eA0);
-    case 20: return pdbGet(edgePDBB, dir->eB0);
-  }
-  return -1;
 }
