@@ -1,13 +1,15 @@
 // Two-phase Rubik's Cube solver in C, compiled to WebAssembly.
 // Build: clang --target=wasm32 -O3 -nostdlib -Wl,--no-entry -Wl,--export-memory -Wl,--strip-all solver.c -o solver.wasm
 // Phase 1 drives twist/flip/slice to the subgroup <U,D,R2,F2,L2,B2>; phase 2 finishes inside it.
-// The search samples: naked phase-1 nodes (twist/flip/slice/corner only) dive each phase-1
-// length under a per-level node cap, and later passes re-dive unfinished levels with a new
-// deterministic noise seed instead of spending the budget on exhaustiveness proofs. Bounds:
-// coordinate pruning tables (twist/flip/slice pairs, combined per-node move rows), corner ball
-// bounds, and edge-triple relaxations (fE, pdbSU) at the root. Endpoints rebuild the edge
-// permutation from the move path and are finished exactly by phase-2 IDA* with an unrestricted
-// meet-in-the-middle table (depth 8), memoised across passes.
+// The search dives each phase-1 length with lean nodes (twist/flip/slice/corner/edge-triple
+// coordinates plus the tracked edge permutation): children are pruned by dist1 and ball
+// bounds, ordered by dist1*8 + ball + seeded noise, and the last two levels use exact
+// endpoint bounds from the tracked edges. Per-level node caps abort a dive and later passes
+// re-dive it with a new noise seed; with the shipped caps the shallow and mid levels run to
+// completion and only the deepest levels sample. Bounds: coordinate pruning tables
+// (twist/flip/slice pairs), corner/edge ball bounds, and edge-triple relaxations (fE, pdbSU).
+// Endpoints are finished exactly by phase-2 IDA* with an unrestricted meet-in-the-middle
+// table (depth 8), memoised across passes.
 // Search budgets count nodes, never the clock, so runs are deterministic.
 typedef unsigned char u8;
 typedef unsigned short u16;
@@ -236,6 +238,7 @@ static void buildMoveTables(void){
 static u8 *twistSlice, *flipSlice, *flipTwist, *cornerDistAll, *cornerSlice, *edgeSlice;
 static u8 *lvlBound[17], *ballE3[17], *ballE3u2[17], *fE, *pdbSU1, *pdbSU2;
 static u8 *tsMovePrun, *fsMovePrun;
+static u32 *tsPack; static u16 *fsPack;
 static u8 *ballBestFromC[17], *ballBestFromE[17], *ballBestFromE2[17];
 
 static u8 *bfsPair(const u16 *TA, int A, const u16 *TB, int B, int sa, int sb, const u8 *moves, int nm, int maxD){
@@ -427,6 +430,23 @@ static void buildPruning(void){
     int base = (f * 495 + sl) * 18;
     for(int m = 0; m < 18; m++) fsMovePrun[base + m] = flipSlice[flipMove[f * 18 + m] * 495 + sliceMove[sl * 18 + m]];
   }
+  // Packed child rows: one load per move yields child coordinates and the pair bound.
+  tsPack = alloc(2187 * 495 * 18 * 4);
+  for(int t = 0; t < 2187; t++) for(int sl = 0; sl < 495; sl++){
+    int base = (t * 495 + sl) * 18;
+    for(int m = 0; m < 18; m++){
+      int ct = twistMove[t * 18 + m], cs = sliceMove[sl * 18 + m];
+      tsPack[base + m] = (u32)ct | ((u32)cs << 12) | ((u32)twistSlice[ct * 495 + cs] << 21);
+    }
+  }
+  fsPack = alloc(2048 * 495 * 18 * 2);
+  for(int f = 0; f < 2048; f++) for(int sl = 0; sl < 495; sl++){
+    int base = (f * 495 + sl) * 18;
+    for(int m = 0; m < 18; m++){
+      int cf = flipMove[f * 18 + m], cs = sliceMove[sl * 18 + m];
+      fsPack[base + m] = (u16)(cf | (flipSlice[cf * 495 + cs] << 11));
+    }
+  }
 }
 
 // ---- pattern databases (4-bit packed) ----
@@ -578,8 +598,8 @@ static void buildEdgePDB(void){
   int N = 665280 * 64;
   edgePDB = alloc((N + 1) / 2);
   edgePDBB = alloc((N + 1) / 2);
+  buildEdgeTrans(); // rankTrans/deltaBits persist for search; allocate outside the reset mark
   unsigned char *mark = allocMark();
-  buildEdgeTrans();
   buildEdgePDBFrom(edgePDB, 0);
   u8 goalPos[6] = {6, 7, 8, 9, 10, 11};
   buildEdgePDBFrom(edgePDBB, rankPos6(goalPos) * 64);
@@ -683,12 +703,16 @@ static int p2TailLen = 0;
 // (0 fixed, 1 insertion-sorted, 2 counting-sorted), 3 p2Order (0 fixed, 1 sorted),
 // 4 pruneMode (0 combined move rows, 1 direct pair lookups), 5 useFlipTwist
 // (0 off, 1 per child, 2 per node entry), 6 useLvlBound, 7 p2Subcap, 8 mitmDepth,
-// 9 endpointOff (profiling), 10 useEdgeBall, 11 useFE (fE/pdbSU entry bounds).
-static int cfgLevelCap = 1500000;
+// 9 endpointOff (profiling), 10 useEdgeBall, 11 useFE (fE/pdbSU entry bounds),
+// 12 scoreMode (0 dist1-primary, 1 ball-primary, 2 estimated-total-primary),
+// 13 usePDB (0 off, 1 corner, 2 corner+edge; built at init when set),
+// 14 totalMode (0 per-level sampling, 1 variable-length total DFS sampling),
+// 15 lookahead (0 off, 1 endpoint lb2 filter/order, 2 + penultimate prune, 3 + penultimate order).
+static int cfgLevelCap = 100000000;
 static int cfgNoiseAmp = 15;
 static int cfgOrder = 1;
 static int cfgP2Order = 1;
-static int cfgPruneMode = 0;
+static int cfgPruneMode = 1;
 static int cfgUseFT = 2;
 static int cfgUseLvl = 1;
 static int cfgP2Subcap = 40000;
@@ -696,6 +720,10 @@ static int cfgMitmDepth = 8;
 static int cfgEndpointOff = 0;
 static int cfgUseEdge = 1;
 static int cfgUseFE = 1;
+static int cfgScoreMode = 0;
+static int cfgUsePDB = 0;
+static int cfgTotal = 0;
+static int cfgLookahead = 2;
 static int bcBuf[512];
 
 static int dist1Of(int twist, int flip, int slice){
@@ -785,19 +813,23 @@ struct Dir {
   u8 ep0[12], eo0[12];
   Memo memo; int memoReady;
   Retry *retries; int retryN, retryCap;
-  int proven, stalledBest, bestFound;
+  int proven, stalledBest, bestFound, minBound;
   u64 nodes; int endpoints;
   // sampling state
   u32 seedBase, seedNow;
   int passSeed, passNextL1, ranThisPass;
-  int curL1, sp, levelActive, levelUnresolved;
+  int curL1, sp, levelActive, levelUnresolved, passCompleted;
+  int sEst[17];
   u64 levelP1Start;
   u8 levelDone[17];
   u64 lvlNodes[17];
   int lvlEp[17];
   u8 path[17];
-  int sTwist[17], sFlip[17], sSlice[17], sCp[17], sU1[17], sU2[17], sLast[17], sLb[17], sIdx[17], sCnt[17];
-  int cMv[17 * 18], cTw[17 * 18], cFl[17 * 18], cSl[17 * 18], cCp[17 * 18], cU1[17 * 18], cU2[17 * 18], cLb[17 * 18], cOrd[17 * 18];
+  int sTwist[17], sFlip[17], sSlice[17], sCp[17], sU1[17], sU2[17], sEA[17], sEB[17], sLast[17], sLb[17], sIdx[17], sCnt[17];
+  int sEpc[17], sSpc[17];
+  u8 epSt[17 * 12];
+  int cMv[17 * 18], cTw[17 * 18], cFl[17 * 18], cSl[17 * 18], cCp[17 * 18], cU1[17 * 18], cU2[17 * 18], cEA[17 * 18], cEB[17 * 18], cLb[17 * 18], cOrd[17 * 18];
+  int cEpc[17 * 18], cSpc[17 * 18];
 };
 typedef struct {
   Dir dirs[2];
@@ -967,18 +999,16 @@ static void handleEndpoint(Dir *dir, int d){
   if(cap < 0) return;
   if(cfgEndpointOff) return;
   for(int i = 0; i < L1; i++) path1[i] = dir->path[i];
-  u8 ep[12];
-  for(int i = 0; i < 12; i++) ep[i] = dir->ep0[i];
-  for(int j = 0; j < L1; j++){
-    const u8 *q = moveEp[path1[j]];
-    u8 ne[12];
-    for(int i = 0; i < 12; i++) ne[i] = ep[q[i]];
-    for(int i = 0; i < 12; i++) ep[i] = ne[i];
-  }
   int cp = dir->sCp[d];
-  int epc = rankLehmer(ep, 8, 0), spc = rankLehmer(ep, 4, 8);
+  int epc, spc;
+  if(dir->sEpc[d] >= 0){ epc = dir->sEpc[d]; spc = dir->sSpc[d]; }
+  else {
+    const u8 *ep = &dir->epSt[d * 12];
+    epc = rankLehmer(ep, 8, 0); spc = rankLehmer(ep, 4, 8);
+  }
   int lb2 = cornerSlice[cp * 24 + spc];
   int lb2e = edgeSlice[epc * 24 + spc]; if(lb2e > lb2) lb2 = lb2e;
+  if(L1 + lb2 < dir->minBound) dir->minBound = L1 + lb2;
   if(lb2 > cap) return;
   if(!dir->memoReady){ memoInit(&dir->memo); dir->memoReady = 1; }
   Memo *memo = &dir->memo;
@@ -1057,11 +1087,18 @@ static void genChildren(Dir *dir, int d){
   const u16 *u1m = &urtoulMove[u1 * 18], *u2m = &ubtodfMove[u2 * 18];
   const u8 *tsRow = cfgPruneMode == 0 ? &tsMovePrun[(twist * 495 + slice) * 18] : 0;
   const u8 *fsRow = cfgPruneMode == 0 ? &fsMovePrun[(flip * 495 + slice) * 18] : 0;
+  const u32 *tpRow = cfgPruneMode == 2 ? &tsPack[(twist * 495 + slice) * 18] : 0;
+  const u16 *fpRow = cfgPruneMode == 2 ? &fsPack[(flip * 495 + slice) * 18] : 0;
   const u8 *lbRow = lvlBound[rem1];
   const u8 *beRow = ballE3[rem1];
   const u8 *be2Row = ballE3u2[rem1];
   const u8 *next = NEXT1[dir->sLast[d]];
   int nn = NEXT1N[dir->sLast[d]];
+  int eA = dir->sEA[d], eB = dir->sEB[d];
+  const u32 *rtA = cfgUsePDB >= 2 ? &rankTrans[(eA >> 6) * 18] : 0;
+  const u8 *dbA = cfgUsePDB >= 2 ? &deltaBits[(eA >> 6) * 18] : 0;
+  const u32 *rtB = cfgUsePDB >= 2 ? &rankTrans[(eB >> 6) * 18] : 0;
+  const u8 *dbB = cfgUsePDB >= 2 ? &deltaBits[(eB >> 6) * 18] : 0;
   int amp = cfgNoiseAmp;
   u32 seedD = dir->seedNow ^ (u32)(d * 0x27D4EB2Fu);
   int scores[18];
@@ -1069,7 +1106,15 @@ static void genChildren(Dir *dir, int d){
   for(int k = 0; k < nn; k++){
     int m = next[k];
     int d1c, ct, cf, cs;
-    if(cfgPruneMode == 0){
+    if(cfgPruneMode == 2){
+      u32 tp = tpRow[m];
+      d1c = (tp >> 21) & 31;
+      if(d1c > rem1) continue;
+      u16 fp = fpRow[m];
+      int v = (fp >> 11) & 31; if(v > d1c) d1c = v;
+      if(d1c > rem1) continue;
+      ct = tp & 4095; cs = (tp >> 12) & 511; cf = fp & 2047;
+    } else if(cfgPruneMode == 0){
       d1c = tsRow[m];
       if(d1c > rem1) continue;
       int v = fsRow[m]; if(v > d1c) d1c = v;
@@ -1089,17 +1134,89 @@ static void genChildren(Dir *dir, int d){
     }
     int ccp = cm[m];
     int lb = cfgUseLvl ? lbRow[ccp] : 0;
-    int cu1 = u1m[m], cu2 = u2m[m];
-    if(cfgUseEdge){
-      int e1 = beRow[cu1]; if(e1 > lb) lb = e1;
-      int e2 = be2Row[cu2]; if(e2 > lb) lb = e2;
+    int cu1 = 0, cu2 = 0;
+    if(cfgUseEdge || cfgUseFE || cfgScoreMode == 3){
+      cu1 = u1m[m]; cu2 = u2m[m];
+      if(cfgUseEdge){
+        int e1 = beRow[cu1]; if(e1 > lb) lb = e1;
+        int e2 = be2Row[cu2]; if(e2 > lb) lb = e2;
+      }
+    }
+    int hC = 0, hA = 0, hB = 0, ceA = 0, ceB = 0;
+    if(cfgUsePDB){
+      hC = pdbGet(cornerPDB, (u32)ccp * 2187 + ct);
+      int plb = hC - rem1; if(plb > lb) lb = plb;
+    }
+    if(cfgUsePDB >= 2){
+      ceA = (int)((rtA[m] << 6) | ((eA & 63) ^ dbA[m]));
+      ceB = (int)((rtB[m] << 6) | ((eB & 63) ^ dbB[m]));
+      hA = pdbGet(edgePDB, ceA);
+      hB = pdbGet(edgePDBB, ceB);
+      int plb = hA - rem1; if(plb > lb) lb = plb;
+      plb = hB - rem1; if(plb > lb) lb = plb;
     }
     if(L1 + lb >= bestLenRun) continue;
-    int score = d1c * 8 + lb;
+    int score;
+    if(cfgScoreMode == 1) score = lb * 8 + d1c;
+    else if(cfgScoreMode == 2 || cfgScoreMode == 4){
+      int est = L1 + lb;
+      int estP = d + 1 + hC; if(estP > est) est = estP;
+      if(cfgScoreMode == 4){
+        int eA2 = d + 1 + hA; if(eA2 > est) est = eA2;
+        int eB2 = d + 1 + hB; if(eB2 > est) est = eB2;
+      }
+      score = est * 8 + d1c;
+    } else if(cfgScoreMode == 3){
+      // Edge-triple relaxations estimate the total directly: fE/pdbSU bound the moves to a
+      // G1 endpoint plus that endpoint's edge phase-2 distance.
+      int est = L1 + lb;
+      int ef = d + 1 + fE[cu1 * 1320 + cu2]; if(ef > est) est = ef;
+      int g2 = d + 1 + pdbSU1[cs * 1320 + cu1]; if(g2 > est) est = g2;
+      int g3 = d + 1 + pdbSU2[cs * 1320 + cu2]; if(g3 > est) est = g3;
+      if(est >= bestLenRun) continue;
+      score = est * 8 + d1c;
+    } else score = d1c * 8 + lb;
     if(amp) score += noiseTab[(ct * 31 + cf * 17 + cs * 7 + ccp + (seedD >> 4)) & 4095] & amp;
+    int cEpcV = -1, cSpcV = -1;
+    if(rem1 == 0 && cfgLookahead >= 1){
+      // Endpoint child: exact phase-2 bound from the tracked edge permutation.
+      const u8 *q = moveEp[m];
+      u8 epC[12];
+      for(int i = 0; i < 12; i++) epC[i] = dir->epSt[d * 12 + q[i]];
+      cEpcV = rankLehmer(epC, 8, 0); cSpcV = rankLehmer(epC, 4, 8);
+      int lb2 = cornerSlice[ccp * 24 + cSpcV];
+      int lb2e = edgeSlice[cEpcV * 24 + cSpcV]; if(lb2e > lb2) lb2 = lb2e;
+      if(L1 + lb2 < dir->minBound) dir->minBound = L1 + lb2;
+      if(lb2 > bestLenRun - L1 - 1) continue;
+      score = lb2 * 8 + lb + (amp ? (noiseTab[(ct * 31 + cf * 17 + cs * 7 + ccp + (seedD >> 4)) & 4095] & amp) : 0);
+    } else if(rem1 == 1 && cfgLookahead >= 2){
+      // Penultimate child: prune (and optionally order) by the best exact endpoint bound below.
+      const u8 *q = moveEp[m];
+      u8 epC[12];
+      for(int i = 0; i < 12; i++) epC[i] = dir->epSt[d * 12 + q[i]];
+      int minLb2 = 99;
+      const u8 *next2 = NEXT1[m / 3];
+      int nn2 = NEXT1N[m / 3];
+      for(int k2 = 0; k2 < nn2; k2++){
+        int m2 = next2[k2];
+        if(IN2[m2]) continue;
+        if(twistMove[ct * 18 + m2] || flipMove[cf * 18 + m2] || sliceMove[cs * 18 + m2]) continue;
+        int gcp = cornerMove[ccp * 18 + m2];
+        const u8 *q2 = moveEp[m2];
+        u8 epG[12];
+        for(int i = 0; i < 12; i++) epG[i] = epC[q2[i]];
+        int gepc = rankLehmer(epG, 8, 0), gspc = rankLehmer(epG, 4, 8);
+        int lb2 = cornerSlice[gcp * 24 + gspc];
+        int lb2e = edgeSlice[gepc * 24 + gspc]; if(lb2e > lb2) lb2 = lb2e;
+        if(lb2 < minLb2) minLb2 = lb2;
+      }
+      if(minLb2 > bestLenRun - L1 - 1) continue;
+      if(cfgLookahead >= 3) score = minLb2 * 8 + lb + (amp ? (noiseTab[(ct * 31 + cf * 17 + cs * 7 + ccp + (seedD >> 4)) & 4095] & amp) : 0);
+    }
     int j = b + cnt;
     dir->cMv[j] = m; dir->cTw[j] = ct; dir->cFl[j] = cf; dir->cSl[j] = cs; dir->cCp[j] = ccp;
-    dir->cU1[j] = cu1; dir->cU2[j] = cu2; dir->cLb[j] = lb;
+    dir->cU1[j] = cu1; dir->cU2[j] = cu2; dir->cEA[j] = ceA; dir->cEB[j] = ceB; dir->cLb[j] = lb;
+    dir->cEpc[j] = cEpcV; dir->cSpc[j] = cSpcV;
     scores[cnt] = score;
     cnt++;
   }
@@ -1137,8 +1254,21 @@ static void startLevel(Dir *dir, int L1){
   dir->levelP1Start = statP1;
   dir->sTwist[0] = dir->twist0; dir->sFlip[0] = dir->flip0; dir->sSlice[0] = dir->slice0; dir->sCp[0] = dir->cp0;
   dir->sU1[0] = dir->u10; dir->sU2[0] = dir->u20;
+  dir->sEA[0] = dir->eA0; dir->sEB[0] = dir->eB0;
+  dir->sEpc[0] = -1; dir->sSpc[0] = -1;
+  for(int i = 0; i < 12; i++) dir->epSt[i] = dir->ep0[i];
   dir->sLast[0] = 6; dir->sLb[0] = 0; dir->sIdx[0] = -1; dir->sCnt[0] = 0;
   dir->seedNow = dir->seedBase ^ (u32)dir->passSeed * 2654435761u ^ (u32)L1 * 40503u;
+}
+// Per-level caps: shallow levels complete cheaply and are allowed to finish; deep levels
+// (where good endpoints need a near-perfect phase 2) get tight caps and rely on re-dives.
+static u64 capForLevel(int L1){
+  u64 base = (u64)cfgLevelCap;
+  if(L1 <= 12) return base * 8;
+  if(L1 == 13) return base * 16;
+  if(L1 == 14) return base * 4;
+  if(L1 == 15) return base;
+  return base / 2;
 }
 // Runs the current level until its stack empties (level proven when no endpoint is left
 // unresolved), the per-level cap aborts it (stack discarded; next pass re-dives), or the
@@ -1148,7 +1278,7 @@ static void runLevelSlice(Dir *dir){
     int d = dir->sp - 1;
     if(dir->sIdx[d] == -1){
       if(nodeClock >= sliceEnd){ sliceAbort = 1; return; }
-      if(statP1 - dir->levelP1Start >= (u64)cfgLevelCap){ dir->sp = 0; dir->levelActive = 0; return; }
+      if(statP1 - dir->levelP1Start >= capForLevel(dir->curL1)){ dir->sp = 0; dir->levelActive = 0; return; }
       nodeClock++;
       statP1++;
       dir->lvlNodes[dir->curL1]++;
@@ -1178,7 +1308,13 @@ static void runLevelSlice(Dir *dir){
       int nd = d + 1;
       dir->path[d] = dir->cMv[b + k];
       dir->sTwist[nd] = dir->cTw[b + k]; dir->sFlip[nd] = dir->cFl[b + k]; dir->sSlice[nd] = dir->cSl[b + k];
-      dir->sCp[nd] = dir->cCp[b + k]; dir->sU1[nd] = dir->cU1[b + k]; dir->sU2[nd] = dir->cU2[b + k]; dir->sLb[nd] = dir->cLb[b + k];
+      dir->sCp[nd] = dir->cCp[b + k]; dir->sU1[nd] = dir->cU1[b + k]; dir->sU2[nd] = dir->cU2[b + k];
+      dir->sEA[nd] = dir->cEA[b + k]; dir->sEB[nd] = dir->cEB[b + k]; dir->sLb[nd] = dir->cLb[b + k];
+      dir->sEpc[nd] = dir->cEpc[b + k]; dir->sSpc[nd] = dir->cSpc[b + k];
+      {
+        const u8 *q = moveEp[dir->cMv[b + k]];
+        for(int i = 0; i < 12; i++) dir->epSt[nd * 12 + i] = dir->epSt[d * 12 + q[i]];
+      }
       dir->sLast[nd] = dir->cMv[b + k] / 3; dir->sIdx[nd] = -1;
       dir->sp++;
       continue;
@@ -1187,6 +1323,167 @@ static void runLevelSlice(Dir *dir){
   }
   dir->levelActive = 0;
   if(!dir->levelUnresolved) dir->levelDone[dir->curL1] = 1;
+}
+// Variable-length total DFS: one tree for every phase-1 length. A node is an endpoint
+// whenever twist/flip/slice are all zero; children are pruned and ordered by an estimated
+// total (depth + dist1 + ball bound, edge-triple relaxations, pattern databases), so dives
+// head for low-total endpoints at whatever depth they live. Passes re-dive under a node cap
+// with a fresh noise seed; a completed pass proves no improvement exists.
+static void genChildrenTotal(Dir *dir, int d){
+  int twist = dir->sTwist[d], flip = dir->sFlip[d], slice = dir->sSlice[d], cp = dir->sCp[d];
+  int u1 = dir->sU1[d], u2 = dir->sU2[d];
+  int b = d * 18;
+  const u16 *tm = &twistMove[twist * 18], *fm = &flipMove[flip * 18], *sm = &sliceMove[slice * 18], *cm = &cornerMove[cp * 18];
+  const u16 *u1m = &urtoulMove[u1 * 18], *u2m = &ubtodfMove[u2 * 18];
+  const u8 *tsRow = cfgPruneMode == 0 ? &tsMovePrun[(twist * 495 + slice) * 18] : 0;
+  const u8 *fsRow = cfgPruneMode == 0 ? &fsMovePrun[(flip * 495 + slice) * 18] : 0;
+  const u32 *tpRow = cfgPruneMode == 2 ? &tsPack[(twist * 495 + slice) * 18] : 0;
+  const u16 *fpRow = cfgPruneMode == 2 ? &fsPack[(flip * 495 + slice) * 18] : 0;
+  const u8 *next = NEXT1[dir->sLast[d]];
+  int nn = NEXT1N[dir->sLast[d]];
+  int eA = dir->sEA[d], eB = dir->sEB[d];
+  const u32 *rtA = cfgUsePDB >= 2 ? &rankTrans[(eA >> 6) * 18] : 0;
+  const u8 *dbA = cfgUsePDB >= 2 ? &deltaBits[(eA >> 6) * 18] : 0;
+  const u32 *rtB = cfgUsePDB >= 2 ? &rankTrans[(eB >> 6) * 18] : 0;
+  const u8 *dbB = cfgUsePDB >= 2 ? &deltaBits[(eB >> 6) * 18] : 0;
+  int amp = cfgNoiseAmp;
+  u32 seedD = dir->seedNow ^ (u32)(d * 0x27D4EB2Fu);
+  int rem16 = 16 - d - 1;
+  int scores[18];
+  int cnt = 0;
+  for(int k = 0; k < nn; k++){
+    int m = next[k];
+    int d1c, ct, cf, cs;
+    if(cfgPruneMode == 2){
+      u32 tp = tpRow[m];
+      d1c = (tp >> 21) & 31;
+      if(d1c > rem16) continue;
+      u16 fp = fpRow[m];
+      int v = (fp >> 11) & 31; if(v > d1c) d1c = v;
+      if(d1c > rem16) continue;
+      ct = tp & 4095; cs = (tp >> 12) & 511; cf = fp & 2047;
+    } else if(cfgPruneMode == 0){
+      d1c = tsRow[m];
+      if(d1c > rem16) continue;
+      int v = fsRow[m]; if(v > d1c) d1c = v;
+      if(d1c > rem16) continue;
+      ct = tm[m]; cf = fm[m]; cs = sm[m];
+    } else {
+      ct = tm[m]; cs = sm[m];
+      d1c = twistSlice[ct * 495 + cs];
+      if(d1c > rem16) continue;
+      cf = fm[m];
+      int v = flipSlice[cf * 495 + cs]; if(v > d1c) d1c = v;
+      if(d1c > rem16) continue;
+    }
+    if(cfgUseFT == 1){
+      int v = flipTwist[ct * 2048 + cf];
+      if(v > d1c){ d1c = v; if(d1c > rem16) continue; }
+    }
+    int ccp = cm[m];
+    int cu1 = u1m[m], cu2 = u2m[m];
+    int lb = lvlBound[d1c][ccp];
+    int e1 = ballE3[d1c][cu1]; if(e1 > lb) lb = e1;
+    int e2 = ballE3u2[d1c][cu2]; if(e2 > lb) lb = e2;
+    int est = d + 1 + d1c + lb;
+    int ef = d + 1 + fE[cu1 * 1320 + cu2]; if(ef > est) est = ef;
+    int g2 = d + 1 + pdbSU1[cs * 1320 + cu1]; if(g2 > est) est = g2;
+    int g3 = d + 1 + pdbSU2[cs * 1320 + cu2]; if(g3 > est) est = g3;
+    int ceA = 0, ceB = 0;
+    if(cfgUsePDB){
+      int hC = pdbGet(cornerPDB, (u32)ccp * 2187 + ct);
+      int ep2 = d + 1 + hC; if(ep2 > est) est = ep2;
+    }
+    if(cfgUsePDB >= 2){
+      ceA = (int)((rtA[m] << 6) | ((eA & 63) ^ dbA[m]));
+      ceB = (int)((rtB[m] << 6) | ((eB & 63) ^ dbB[m]));
+      int hA = pdbGet(edgePDB, ceA);
+      int ep2 = d + 1 + hA; if(ep2 > est) est = ep2;
+      int hB = pdbGet(edgePDBB, ceB);
+      ep2 = d + 1 + hB; if(ep2 > est) est = ep2;
+    }
+    if(est >= bestLenRun) continue;
+    int score = est * 8 + d1c;
+    if(amp) score += noiseTab[(ct * 31 + cf * 17 + cs * 7 + ccp + (seedD >> 4)) & 4095] & amp;
+    int j = b + cnt;
+    dir->cMv[j] = m; dir->cTw[j] = ct; dir->cFl[j] = cf; dir->cSl[j] = cs; dir->cCp[j] = ccp;
+    dir->cU1[j] = cu1; dir->cU2[j] = cu2; dir->cEA[j] = ceA; dir->cEB[j] = ceB; dir->cLb[j] = est;
+    scores[cnt] = score;
+    cnt++;
+  }
+  dir->sCnt[d] = cnt;
+  if(cfgOrder == 0){
+    for(int i = 0; i < cnt; i++) dir->cOrd[b + i] = i;
+  } else {
+    int ord[18];
+    for(int i = 0; i < cnt; i++) ord[i] = i;
+    for(int i = 1; i < cnt; i++){
+      int v = ord[i], sv = scores[v], j = i - 1;
+      while(j >= 0 && scores[ord[j]] > sv){ ord[j + 1] = ord[j]; j--; }
+      ord[j + 1] = v;
+    }
+    for(int i = 0; i < cnt; i++) dir->cOrd[b + i] = ord[i];
+  }
+  dir->sIdx[d] = 0;
+}
+static void startTotal(Dir *dir){
+  dir->curL1 = 16;
+  dir->sp = 1;
+  dir->levelActive = 1;
+  dir->levelUnresolved = 0;
+  dir->passCompleted = 0;
+  dir->levelP1Start = statP1;
+  dir->sTwist[0] = dir->twist0; dir->sFlip[0] = dir->flip0; dir->sSlice[0] = dir->slice0; dir->sCp[0] = dir->cp0;
+  dir->sU1[0] = dir->u10; dir->sU2[0] = dir->u20;
+  dir->sEA[0] = dir->eA0; dir->sEB[0] = dir->eB0;
+  dir->sEpc[0] = -1; dir->sSpc[0] = -1;
+  for(int i = 0; i < 12; i++) dir->epSt[i] = dir->ep0[i];
+  dir->sLast[0] = 6; dir->sLb[0] = 0; dir->sEst[0] = 0; dir->sIdx[0] = -1; dir->sCnt[0] = 0;
+  dir->seedNow = dir->seedBase ^ (u32)dir->passSeed * 2654435761u ^ 0x51AB3u;
+}
+static void runTotalSlice(Dir *dir){
+  while(dir->sp > 0){
+    int d = dir->sp - 1;
+    if(dir->sIdx[d] == -1){
+      if(nodeClock >= sliceEnd){ sliceAbort = 1; return; }
+      if(statP1 - dir->levelP1Start >= (u64)cfgLevelCap){ dir->sp = 0; dir->levelActive = 0; return; }
+      nodeClock++;
+      statP1++;
+      dir->lvlNodes[16]++;
+      if(dir->sTwist[d] == 0 && dir->sFlip[d] == 0 && dir->sSlice[d] == 0){
+        dir->lvlEp[16]++;
+        handleEndpoint(dir, d);
+        if(sliceAbort) return;
+      }
+      if(d == 16){ dir->sp--; continue; }
+      if(dir->sEst[d] >= bestLenRun){ dir->sp--; continue; }
+      if(cfgUseFT == 2 && flipTwist[dir->sTwist[d] * 2048 + dir->sFlip[d]] > 16 - d){ dir->sp--; continue; }
+      genChildrenTotal(dir, d);
+      if(dir->sCnt[d] == 0) dir->sp--;
+      continue;
+    }
+    if(dir->sIdx[d] < dir->sCnt[d]){
+      int b = d * 18;
+      int k = dir->cOrd[b + dir->sIdx[d]++];
+      int nd = d + 1;
+      dir->path[d] = dir->cMv[b + k];
+      dir->sTwist[nd] = dir->cTw[b + k]; dir->sFlip[nd] = dir->cFl[b + k]; dir->sSlice[nd] = dir->cSl[b + k];
+      dir->sCp[nd] = dir->cCp[b + k]; dir->sU1[nd] = dir->cU1[b + k]; dir->sU2[nd] = dir->cU2[b + k];
+      dir->sEA[nd] = dir->cEA[b + k]; dir->sEB[nd] = dir->cEB[b + k];
+      dir->sEpc[nd] = -1; dir->sSpc[nd] = -1;
+      {
+        const u8 *q = moveEp[dir->cMv[b + k]];
+        for(int i = 0; i < 12; i++) dir->epSt[nd * 12 + i] = dir->epSt[d * 12 + q[i]];
+      }
+      dir->sEst[nd] = dir->cLb[b + k]; dir->sLb[nd] = 0;
+      dir->sLast[nd] = dir->cMv[b + k] / 3; dir->sIdx[nd] = -1;
+      dir->sp++;
+      continue;
+    }
+    dir->sp--;
+  }
+  dir->levelActive = 0;
+  dir->passCompleted = 1;
 }
 static int levelNeeded(Dir *dir, int L1){
   if(L1 > 16 || L1 >= bestLenRun) return 0;
@@ -1214,6 +1511,22 @@ static void runDir(Dir *dir, u64 slice){
   u64 start = nodeClock;
   if(dir->lbRoot >= bestLenRun){ dir->proven = 1; return; }
   processRetries(dir);
+  if(cfgTotal){
+    while(nodeClock < sliceEnd && !sliceAbort){
+      if(!dir->levelActive) startTotal(dir);
+      runTotalSlice(dir);
+      if(sliceAbort) break;
+      if(!dir->levelActive){
+        if(dir->passCompleted && !dir->levelUnresolved && dir->retryN == 0){ dir->proven = 1; break; }
+        dir->passSeed++;
+        statPasses++;
+      }
+    }
+    dir->nodes += nodeClock - start;
+    curSlot->nodes += nodeClock - start;
+    if(bestLenRun <= dir->lbRoot) dir->proven = 1;
+    return;
+  }
   while(nodeClock < sliceEnd && !sliceAbort){
     if(!dir->levelActive){
       int L1max = bestLenRun - 1; if(L1max > 16) L1max = 16;
@@ -1296,15 +1609,15 @@ static void setupDir(Dir *dir, const u8 *cp, const u8 *co, const u8 *ep, const u
   for(int L = 0; L < 17; L++){ dir->levelDone[L] = 0; dir->lvlNodes[L] = 0; dir->lvlEp[L] = 0; }
   if(dir->memoReady) memoReset(&dir->memo);
   dir->retryN = 0;
-  dir->proven = 0; dir->stalledBest = -1; dir->bestFound = 99;
+  dir->proven = 0; dir->stalledBest = -1; dir->bestFound = 99; dir->minBound = 99;
   dir->nodes = 0; dir->endpoints = 0;
 }
 
 // ---- exports ----
 __attribute__((export_name("initTables"))) int initTables(void){ buildMoveTables(); return 0; }
 __attribute__((export_name("initPruning"))) int initPruning(void){ buildPruning(); return 0; }
-__attribute__((export_name("initCornerPDB"))) int initCornerPDB(void){ return 0; }
-__attribute__((export_name("initEdgePDB"))) int initEdgePDB(void){ return 0; }
+__attribute__((export_name("initCornerPDB"))) int initCornerPDB(void){ if(cfgUsePDB) buildCornerPDB(); return 0; }
+__attribute__((export_name("initEdgePDB"))) int initEdgePDB(void){ if(cfgUsePDB >= 2) buildEdgePDB(); return 0; }
 __attribute__((export_name("initMitm"))) int initMitm(void){ buildMitm(); return mitmCount; }
 __attribute__((export_name("inPtr"))) u8 *inPtr(void){ return inBuf; }
 __attribute__((export_name("outPtr"))) u8 *outPtr(void){ return outBuf; }
@@ -1349,6 +1662,10 @@ __attribute__((export_name("setCfg"))) void setCfg(int idx, int v){
     case 9: cfgEndpointOff = v; break;
     case 10: cfgUseEdge = v; break;
     case 11: cfgUseFE = v; break;
+    case 12: cfgScoreMode = v; break;
+    case 13: cfgUsePDB = v; break;
+    case 14: cfgTotal = v; for(int s2 = 0; s2 < MAXSLOTS; s2++) for(int d2 = 0; d2 < 2; d2++){ slots[s2].dirs[d2].levelActive = 0; slots[s2].dirs[d2].passSeed = 0; } break;
+    case 15: cfgLookahead = v; break;
   }
 }
 __attribute__((export_name("setOrderMode"))) void setOrderMode(int m){ cfgOrder = m; }
@@ -1356,6 +1673,7 @@ __attribute__((export_name("getDirLB"))) int getDirLB(int slot, int di){ return 
 __attribute__((export_name("dirNodes"))) int dirNodes(int slot, int di){ return (int)slots[slot].dirs[di].nodes; }
 __attribute__((export_name("dirProven"))) int dirProven(int slot, int di){ return slots[slot].dirs[di].proven; }
 __attribute__((export_name("dirBestFound"))) int dirBestFound(int slot, int di){ return slots[slot].dirs[di].bestFound; }
+__attribute__((export_name("dirMinBound"))) int dirMinBound(int slot, int di){ return slots[slot].dirs[di].minBound; }
 __attribute__((export_name("statEpSeen"))) int statEpSeenE(int slot){ (void)slot; return (int)statEpSeen; }
 __attribute__((export_name("statP2Calls"))) int statP2CallsE(int slot){ (void)slot; return (int)statP2Calls; }
 __attribute__((export_name("statMitmLook"))) int statMitmLookE(int slot){ (void)slot; return (int)statMitmLook; }

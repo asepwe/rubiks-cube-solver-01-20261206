@@ -82,18 +82,18 @@ W.initTables();
 lap('move tables');
 W.initPruning();
 lap('pruning');
-W.initCornerPDB();
-lap('corner PDB');
-W.initEdgePDB();
-lap('edge PDB');
-const mitmCount = W.initMitm();
 {
-  const CFG = { LEVELCAP: 0, NOISE: 1, ORDER: 2, P2ORDER: 3, PRUNE: 4, FT: 5, LVL: 6, P2SUBCAP: 7, MITMDEPTH: 8, EPOFF: 9, EDGE: 10, FE: 11 };
+  const CFG = { LEVELCAP: 0, NOISE: 1, ORDER: 2, P2ORDER: 3, PRUNE: 4, FT: 5, LVL: 6, P2SUBCAP: 7, MITMDEPTH: 8, EPOFF: 9, EDGE: 10, FE: 11, SCORE: 12, PDB: 13, TOTAL: 14, LOOK: 15 };
   for (const [name, idx] of Object.entries(CFG)) {
     const v = parseInt(process.env['RUBIK_' + name] ?? '', 10);
     if (!Number.isNaN(v)) W.setCfg(idx, v);
   }
 }
+W.initCornerPDB();
+lap('corner PDB');
+W.initEdgePDB();
+lap('edge PDB');
+const mitmCount = W.initMitm();
 lap('mitm ' + mitmCount);
 DEBUG('wasm memory MB', (W.memory.buffer.byteLength / 1048576).toFixed(0));
 
@@ -158,25 +158,84 @@ function runDirBudget(s, di, budget) {
   }
 }
 lap('phase A used=' + usedNodes);
+if (process.env.RUBIK_TOTALB) W.setCfg(14, 1);
 
-// Phase B: rotate slices to the (cube, orientation) with the largest gap to its lower bound,
-// weighted by the marginal score value of one move at the cube's current length. Orientations
-// whose own best is far from the cube incumbent keep their turn through the gap term; the
-// orientation that produced the incumbent gets a bonus, and spent orientations decay.
+// Phase B1: drive the most promising orientation of each cube to a completed L13 level
+// (exhaustive L13 is where the first improvement below the phase-A incumbent lives).
+// Promise is the orientation's smallest endpoint bound seen so far.
 {
-  while (usedNodes < GLOBAL_BUDGET) {
+  const B1_BUDGET = Math.floor(GLOBAL_BUDGET * (parseFloat(process.env.RUBIK_B1FRAC ?? '') || 0.65));
+  const B1_SLICE = parseInt(process.env.RUBIK_B1SLICE ?? '', 10) || 3000000;
+  while (usedNodes < B1_BUDGET) {
+    let allDone = true;
+    for (const cube of cubes) {
+      if (cube.bestLen <= cube.globalLB) continue;
+      let cubeDone = false;
+      for (const i of cube.slotIdx) for (let di = 0; di < 2; di++) if (W.levelStat(i, di, 13, 0) || W.dirProven(i, di)) cubeDone = true;
+      if (!cubeDone) { allDone = false; break; }
+    }
+    if (allDone) break;
     let pick = null, pickDi = 0, pickScore = 0;
     for (const s of slots) {
       const cube = s.cube;
       if (cube.bestLen <= cube.globalLB) continue;
       for (let di = 0; di < 2; di++) {
         if (W.dirProven(s.slot, di)) continue;
+        if (W.levelStat(s.slot, di, 13, 0)) continue;
         if (s.stalled[di] === cube.bestLen) continue;
         const gap = cube.bestLen - W.getDirLB(s.slot, di);
         if (gap <= 0) continue;
         let score = (gap * gap) / (cube.bestLen * cube.bestLen * cube.bestLen);
-        score /= 1 + s.dirNodes[di] / 4000000;
+        const mb = W.dirMinBound(s.slot, di);
+        score *= 1 + Math.max(0, cube.bestLen - mb) * 2;
+        score /= 1 + s.dirNodes[di] / 12000000;
+        if (score > pickScore) { pickScore = score; pick = s; pickDi = di; }
+      }
+    }
+    if (!pick) break;
+    const before = pick.dirNodes[pickDi];
+    runDirBudget(pick, pickDi, Math.min(B1_SLICE, B1_BUDGET - usedNodes));
+    if (pick.dirNodes[pickDi] === before) pick.stalled[pickDi] = pick.cube.bestLen;
+  }
+  for (const s of slots) s.stalled = [-1, -1];
+}
+lap('phase B1 used=' + usedNodes);
+
+// Phase B2: concentrate on each cube's champion orientation (L13 completed, smallest
+// endpoint bound) until its L14 level completes; only then spread to other orientations.
+// Within the eligible set, slices rotate by gap to the lower bound, weighted by the
+// marginal score value of one move at the cube's current length.
+{
+  const CHAMP = process.env.RUBIK_CHAMP === '1';
+  const championOf = (cube) => {
+    let best = null;
+    for (const i of cube.slotIdx) for (let di = 0; di < 2; di++) {
+      if (W.dirProven(i, di)) continue;
+      const done13 = W.levelStat(i, di, 13, 0) ? 0 : 1;
+      const mb = W.dirMinBound(i, di);
+      const key = done13 * 1000 + mb;
+      if (!best || key < best.key) best = { slot: i, di, key };
+    }
+    return best;
+  };
+  while (usedNodes < GLOBAL_BUDGET) {
+    let pick = null, pickDi = 0, pickScore = 0;
+    for (const s of slots) {
+      const cube = s.cube;
+      if (cube.bestLen <= cube.globalLB) continue;
+      const champ = CHAMP ? championOf(cube) : null;
+      const champL14Done = champ ? !!W.levelStat(champ.slot, champ.di, 14, 0) : true;
+      for (let di = 0; di < 2; di++) {
+        if (W.dirProven(s.slot, di)) continue;
+        if (CHAMP && !champL14Done && !(champ && champ.slot === s.slot && champ.di === di)) continue;
+        if (s.stalled[di] === cube.bestLen) continue;
+        const gap = cube.bestLen - W.getDirLB(s.slot, di);
+        if (gap <= 0) continue;
+        let score = (gap * gap) / (cube.bestLen * cube.bestLen * cube.bestLen);
+        score /= 1 + s.dirNodes[di] / 8000000;
         if (W.dirBestFound(s.slot, di) === cube.bestLen) score *= 1.5;
+        const mb = W.dirMinBound(s.slot, di);
+        if (mb < cube.bestLen) score *= 1 + (cube.bestLen - mb);
         if (score > pickScore) { pickScore = score; pick = s; pickDi = di; }
       }
     }
