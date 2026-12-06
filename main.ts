@@ -2,9 +2,11 @@
 // Three whole-cube rotations are prepared here as recolored facelet strings; the wasm module
 // searches each rotation forward and inverse (six orientations per cube) under node-counted
 // budgets. Phase A gives every orientation one short sampling pass so each cube has an
-// incumbent; phase B rotates 2M-node slices to the (cube, orientation) with the largest gap
-// to its lower bound, weighted by the marginal score value of one move. Budgets count wasm
-// search nodes, never the clock.
+// incumbent, then each orientation quick-solves ranked premove prefixes inside the wasm
+// module. Phase B concentrates on one cube at a time (largest gap to its lower bound
+// first): the cube's best orientation is driven through exhaustive L13 and L14 levels
+// interleaved with its deep premove searches, the second orientation through L13, and the
+// rest sample. Budgets count wasm search nodes, never the clock.
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,9 +16,14 @@ const DEBUG = DEBUG_ON ? (...a) => console.error(...a) : () => {};
 const T0 = DEBUG_ON ? Date.now() : 0;
 const lap = (label) => { if (DEBUG_ON) console.error(label, ((Date.now() - T0) / 1000).toFixed(2) + 's'); };
 
-const GLOBAL_BUDGET = parseInt(process.env.RUBIK_BUDGET ?? '', 10) || 90000000;
+const GLOBAL_BUDGET = parseInt(process.env.RUBIK_BUDGET ?? '', 10) || 280000000;
 const A_DIR = parseInt(process.env.RUBIK_ADIR ?? '', 10) || 200000;
 const B_SLICE = parseInt(process.env.RUBIK_BSLICE ?? '', 10) || 2000000;
+const PREMOVE_ON = process.env.RUBIK_PREMOVE !== '0';
+const CONC_ON = process.env.RUBIK_CONC !== '0';
+const PQ_DIR = parseInt(process.env.RUBIK_PQ ?? '', 10) || 250000;
+const CUBE_SLICE = parseInt(process.env.RUBIK_CSLICE ?? '', 10) || 10000000;
+const SUB_SLICE = parseInt(process.env.RUBIK_SUBSLICE ?? '', 10) || 2000000;
 
 // ---- whole-cube rotations (three axes) ----
 // Each facelet gets a 3D position (x: R+, y: U+, z: F+) and an outward normal, in Kociemba order.
@@ -83,7 +90,7 @@ lap('move tables');
 W.initPruning();
 lap('pruning');
 {
-  const CFG = { LEVELCAP: 0, NOISE: 1, ORDER: 2, P2ORDER: 3, PRUNE: 4, FT: 5, LVL: 6, P2SUBCAP: 7, MITMDEPTH: 8, EPOFF: 9, EDGE: 10, FE: 11, SCORE: 12, PDB: 13, TOTAL: 14, LOOK: 15 };
+  const CFG = { LEVELCAP: 0, NOISE: 1, ORDER: 2, P2ORDER: 3, PRUNE: 4, FT: 5, LVL: 6, P2SUBCAP: 7, MITMDEPTH: 8, EPOFF: 9, EDGE: 10, FE: 11, SCORE: 12, PDB: 13, TOTAL: 14, LOOK: 15, PMMAX: 16, PQCAP: 17, PDEEPN: 18 };
   for (const [name, idx] of Object.entries(CFG)) {
     const v = parseInt(process.env['RUBIK_' + name] ?? '', 10);
     if (!Number.isNaN(v)) W.setCfg(idx, v);
@@ -107,14 +114,14 @@ const cubes = [];
 const slots = [];
 for (const id of readdirSync(I).sort()) {
   const text = readFileSync(join(I, id, 'cube.txt'), 'utf8').replace(/[^URFDLB]/g, '').slice(0, 54);
-  const cube = { id, bestLen: 99, best: null, globalLB: 0, slotIdx: [] };
+  const cube = { id, bestLen: 99, best: null, globalLB: 0, slotIdx: [], bestVia: 0, served: 0, altDeep: false, exhausted: false };
   for (let axis = 0; axis < 3; axis++) {
     const slot = slots.length;
     const rotated = axis === 0 ? text : rotateFacelets(text, axis);
     const bytes = new TextEncoder().encode(rotated);
     mem().set(bytes, W.inPtr());
     W.setCube(slot);
-    const s = { slot, cube, axis, lbMin: W.getLBMin(slot), lbMax: W.getLBMax(slot), nodes: 0, dirNodes: [0, 0], stalled: [-1, -1] };
+    const s = { slot, cube, axis, lbMin: W.getLBMin(slot), lbMax: W.getLBMax(slot), nodes: 0, dirNodes: [0, 0], pmNodes: [0, 0], stalled: [-1, -1] };
     slots.push(s);
     cube.slotIdx.push(slot);
     if (s.lbMax > cube.globalLB) cube.globalLB = s.lbMax;
@@ -125,22 +132,40 @@ lap('parsed');
 
 let usedNodes = 0;
 const T_SEARCH0 = DEBUG_ON ? Date.now() : 0;
-function runDirBudget(s, di, budget) {
+function absorbBest(s, len) {
   const cube = s.cube;
-  const len = W.solveDir(s.slot, di, budget, cube.bestLen);
-  const dn = W.dirNodes(s.slot, di);
-  usedNodes += dn - s.dirNodes[di];
-  s.dirNodes[di] = dn;
-  s.nodes = s.dirNodes[0] + s.dirNodes[1];
   if (len >= 0 && len < cube.bestLen) {
     const fb = ROT[s.axis].faceBack;
     const raw = mem().slice(W.outPtr(), W.outPtr() + len);
     cube.best = Array.from(raw, (m) => fb[(m / 3) | 0] * 3 + (m % 3));
     cube.bestLen = len;
-    DEBUG('improve', cube.id, len, 'used', usedNodes);
+    cube.bestVia = W.improveInfo(s.slot);
+    DEBUG('improve', cube.id, len, 'via pm' + ((cube.bestVia / 100) | 0) + ' L' + (cube.bestVia % 100), 'used', usedNodes);
     return true;
   }
   return false;
+}
+function runDirBudget(s, di, budget) {
+  const len = W.solveDir(s.slot, di, budget, s.cube.bestLen);
+  const dn = W.dirNodes(s.slot, di);
+  usedNodes += dn - s.dirNodes[di];
+  s.dirNodes[di] = dn;
+  s.nodes = s.dirNodes[0] + s.dirNodes[1];
+  return absorbBest(s, len);
+}
+function runPremoveQuick(s, di, budget) {
+  const len = W.premoveQuick(s.slot, di, budget, s.cube.bestLen);
+  const pn = W.pmStat(s.slot, di, 3);
+  usedNodes += pn - s.pmNodes[di];
+  s.pmNodes[di] = pn;
+  return absorbBest(s, len);
+}
+function runPremoveDeep(s, di, budget) {
+  const len = W.premoveDeep(s.slot, di, budget, s.cube.bestLen);
+  const pn = W.pmStat(s.slot, di, 3);
+  usedNodes += pn - s.pmNodes[di];
+  s.pmNodes[di] = pn;
+  return absorbBest(s, len);
 }
 
 // Phase A: one short sampling pass per orientation (cube x rotation x direction).
@@ -158,8 +183,129 @@ function runDirBudget(s, di, budget) {
   }
 }
 lap('phase A used=' + usedNodes);
+
+// Phase A2: premove quick-solves. Each orientation ranks its canonical prefixes inside the
+// wasm module and dives the shortest phase-1 levels of the best premoved cubes, keeping
+// twenty deep premove searches for phase B.
+if (PREMOVE_ON) {
+  for (const s of slots) for (let di = 0; di < 2; di++) {
+    if (s.cube.bestLen <= s.cube.globalLB) continue;
+    runPremoveQuick(s, di, Math.min(PQ_DIR, Math.max(0, GLOBAL_BUDGET - usedNodes)));
+  }
+}
+lap('phase A2 used=' + usedNodes);
 if (process.env.RUBIK_TOTALB) W.setCfg(14, 1);
 
+// Phase B (concentrated): serve one cube at a time in 10M-node slices, largest gap to
+// the lower bound first. Inside a cube, orientations rank by best length found, then by
+// endpoint yield. The top orientation finishes L13 then L14 exhaustively, interleaved
+// with its deep premove searches; the second finishes L13; the rest sample. Cubes whose
+// concentration tasks are finished drop to a sampling tier that rotates by gap.
+function rankDirs(cube) {
+  const rows = [];
+  for (const i of cube.slotIdx) for (let di = 0; di < 2; di++) {
+    rows.push({ s: slots[i], di, bf: W.dirBestFound(i, di), mb: W.dirMinBound(i, di), ep: W.dirEndpoints(i, di), dn: slots[i].dirNodes[di] });
+  }
+  if (process.env.RUBIK_RANK === '1') rows.sort((a, b) => (a.bf - b.bf) || (a.mb - b.mb) || (b.ep - a.ep) || (a.dn - b.dn));
+  else if (process.env.RUBIK_RANK === '2') rows.sort((a, b) => (a.mb - b.mb) || (b.ep - a.ep) || (a.bf - b.bf) || (a.dn - b.dn));
+  else rows.sort((a, b) => (a.mb - b.mb) || (a.bf - b.bf) || (b.ep - a.ep) || (a.dn - b.dn));
+  return rows;
+}
+const DEEPFOCUS = process.env.RUBIK_DEEPFOCUS === undefined ? 2 : parseInt(process.env.RUBIK_DEEPFOCUS, 10);
+function deep12Done(r) {
+  if (!PREMOVE_ON || !r) return true;
+  const deepN = W.pmStat(r.s.slot, r.di, 5);
+  if (deepN === 0) return true;
+  return W.pmStat(r.s.slot, r.di, 10) >= Math.min(deepN, DEEPFOCUS) || !!W.pmStat(r.s.slot, r.di, 4);
+}
+function cubeMinBound(cube) {
+  let mb = 99;
+  for (const i of cube.slotIdx) for (let di = 0; di < 2; di++) { const v = W.dirMinBound(i, di); if (v < mb) mb = v; }
+  return mb;
+}
+function concTier(cube) {
+  const r = rankDirs(cube);
+  const r1 = r[0], r2 = r[1], r3 = r[2];
+  const l14Done = !r1 || W.dirProven(r1.s.slot, r1.di) || W.levelStat(r1.s.slot, r1.di, 14, 0);
+  const l13Done2 = !r2 || W.dirProven(r2.s.slot, r2.di) || W.levelStat(r2.s.slot, r2.di, 13, 0);
+  const l13Done3 = !r3 || W.dirProven(r3.s.slot, r3.di) || W.levelStat(r3.s.slot, r3.di, 13, 0);
+  return (!l14Done || !l13Done2 || !l13Done3 || !deep12Done(r1)) ? 1 : 2;
+}
+function serveCube(cube, sliceBudget) {
+  const end = usedNodes + sliceBudget;
+  while (usedNodes < end && cube.bestLen > cube.globalLB) {
+    const before = usedNodes;
+    const sub = Math.min(SUB_SLICE, end - usedNodes);
+    const r = rankDirs(cube);
+    const r1 = r[0], r2 = r[1], r3 = r[2];
+    const r1L13 = r1 && (W.dirProven(r1.s.slot, r1.di) || W.levelStat(r1.s.slot, r1.di, 13, 0));
+    const r1L14 = r1 && (W.dirProven(r1.s.slot, r1.di) || W.levelStat(r1.s.slot, r1.di, 14, 0));
+    const r2L13 = r2 && (W.dirProven(r2.s.slot, r2.di) || W.levelStat(r2.s.slot, r2.di, 13, 0));
+    const r3L13 = r3 && (W.dirProven(r3.s.slot, r3.di) || W.levelStat(r3.s.slot, r3.di, 13, 0));
+    if (r1 && !r1L13) {
+      runDirBudget(r1.s, r1.di, sub);
+    } else if (r2 && !r2L13) {
+      runDirBudget(r2.s, r2.di, sub);
+    } else if (r3 && !r3L13) {
+      runDirBudget(r3.s, r3.di, sub);
+    } else if (r1 && !deep12Done(r1)) {
+      // Deep premove searches finish their level 12 before the parent L14 drive: their
+      // trees are far smaller and reach endpoints the parent dist1 prune excludes.
+      runPremoveDeep(r1.s, r1.di, sub);
+    } else if (r1 && !r1L14) {
+      cube.subCount = (cube.subCount || 0) + 1;
+      if (PREMOVE_ON && cube.subCount % 3 === 0 && !W.pmStat(r1.s.slot, r1.di, 4)) runPremoveDeep(r1.s, r1.di, sub);
+      else runDirBudget(r1.s, r1.di, sub);
+    } else if (r2 && !deep12Done(r2)) {
+      runPremoveDeep(r2.s, r2.di, sub);
+    } else {
+      // Sampling tier: rotate slices by gap value, alternating deep premove work.
+      let pick = null, pickDi = 0, pickScore = 0;
+      for (const row of r) {
+        const s = row.s, di = row.di;
+        if (W.dirProven(s.slot, di)) continue;
+        if (s.stalled[di] === cube.bestLen) continue;
+        const gap = cube.bestLen - W.getDirLB(s.slot, di);
+        if (gap <= 0) continue;
+        let score = (gap * gap) / (cube.bestLen * cube.bestLen * cube.bestLen);
+        score /= 1 + s.dirNodes[di] / 8000000;
+        if (W.dirBestFound(s.slot, di) === cube.bestLen) score *= 1.5;
+        const mb = W.dirMinBound(s.slot, di);
+        if (mb < cube.bestLen) score *= 1 + (cube.bestLen - mb);
+        if (score > pickScore) { pickScore = score; pick = s; pickDi = di; }
+      }
+      if (!pick) { cube.exhausted = true; break; }
+      if (PREMOVE_ON && cube.altDeep && !W.pmStat(pick.slot, pickDi, 4)) {
+        runPremoveDeep(pick, pickDi, sub);
+      } else {
+        const dnBefore = pick.dirNodes[pickDi];
+        runDirBudget(pick, pickDi, sub);
+        if (pick.dirNodes[pickDi] === dnBefore) pick.stalled[pickDi] = cube.bestLen;
+      }
+      cube.altDeep = !cube.altDeep;
+    }
+    if (usedNodes === before) { cube.exhausted = true; break; }
+  }
+  cube.served++;
+}
+if (CONC_ON) {
+  while (usedNodes < GLOBAL_BUDGET) {
+    let pickCube = null, pickScore = -1;
+    for (const cube of cubes) {
+      if (cube.bestLen <= cube.globalLB || cube.exhausted) continue;
+      const tier = concTier(cube);
+      const gap = cube.bestLen - cube.globalLB;
+      const len = cube.bestLen;
+      // Strict round-robin inside a tier (served count dominates), marginal score value
+      // of one saved move breaks ties: every tier-1 cube progresses its L13/L14 instead
+      // of the highest-value cube hogging the budget.
+      const score = (tier === 1 ? 10000000 : 0) - cube.served * 10000 + (gap * gap * 100000) / (len * len * len);
+      if (score > pickScore) { pickScore = score; pickCube = cube; }
+    }
+    if (!pickCube) break;
+    serveCube(pickCube, Math.min(CUBE_SLICE, GLOBAL_BUDGET - usedNodes));
+  }
+} else {
 // Phase B1: drive the most promising orientation of each cube to a completed L13 level
 // (exhaustive L13 is where the first improvement below the phase-A incumbent lives).
 // Promise is the orientation's smallest endpoint bound seen so far.
@@ -243,10 +389,14 @@ lap('phase B1 used=' + usedNodes);
     const before = pick.dirNodes[pickDi];
     runDirBudget(pick, pickDi, Math.min(B_SLICE, GLOBAL_BUDGET - usedNodes));
     if (pick.dirNodes[pickDi] === before) pick.stalled[pickDi] = pick.cube.bestLen;
+    if (PREMOVE_ON && !W.pmStat(pick.slot, pickDi, 4) && usedNodes < GLOBAL_BUDGET) {
+      runPremoveDeep(pick, pickDi, Math.min(B_SLICE, GLOBAL_BUDGET - usedNodes));
+    }
   }
 }
+}
 for (const cube of cubes) {
-  DEBUG(cube.id, 'best', cube.bestLen, 'lb', cube.globalLB,
+  DEBUG(cube.id, 'best', cube.bestLen, 'lb', cube.globalLB, 'minb', cubeMinBound(cube), 'via pm' + ((cube.bestVia / 100) | 0) + ' L' + (cube.bestVia % 100),
     'dirNodes', cube.slotIdx.map((i) => slots[i].dirNodes.join('/')).join(','),
     'endpoints', cube.slotIdx.map((i) => W.statEndpoints(i)).join(','),
     'proven', cube.slotIdx.map((i) => W.dirProven(i, 0) + '' + W.dirProven(i, 1)).join(','));
@@ -260,6 +410,16 @@ for (const cube of cubes) {
 }
 DEBUG('usedNodes', usedNodes, 'budget', GLOBAL_BUDGET, 'p1', W.statP1(0), 'p2', W.statP2(0),
   'epSeen', W.statEpSeen(0), 'p2calls', W.statP2Calls(0), 'mitm', W.statMitmHit(0) + '/' + W.statMitmLook(0), 'passes', W.statPasses(0));
+if (DEBUG_ON) {
+  let cand = 0, quick = 0, qimp = 0, qfound = 0, pnodes = 0, bestQt = 99;
+  for (const s of slots) for (let di = 0; di < 2; di++) {
+    cand += W.pmStat(s.slot, di, 0); quick += W.pmStat(s.slot, di, 1);
+    qimp += W.pmStat(s.slot, di, 2); pnodes += W.pmStat(s.slot, di, 3);
+    qfound += W.pmStat(s.slot, di, 8);
+    const bq = W.pmStat(s.slot, di, 9); if (bq < bestQt) bestQt = bq;
+  }
+  DEBUG('premove cand', cand, 'quick', quick, 'quickImp', qimp, 'quickFound', qfound, 'bestQt', bestQt, 'pmNodes', pnodes, 'nodesPerQuick', quick ? Math.round(pnodes / quick) : 0);
+}
 if (DEBUG_ON) {
   const sec = (Date.now() - T_SEARCH0) / 1000;
   DEBUG('rates searchSec', sec.toFixed(2), 'p1/s', Math.round(W.statP1(0) / sec), 'p2/s', Math.round(W.statP2(0) / sec),
