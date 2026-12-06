@@ -1,8 +1,10 @@
 // Loader for the WebAssembly two-phase solver (solver.c -> solver.wasm).
 // Three whole-cube rotations are prepared here as recolored facelet strings; the wasm module
-// searches each rotation forward and inverse under node-counted budgets. Phase A seeds every
-// rotation until each cube has an incumbent; phase B concentrates slices on the (cube, rotation)
-// with the largest gap to its lower bound. Budgets count wasm search nodes, never the clock.
+// searches each rotation forward and inverse (six orientations per cube) under node-counted
+// budgets. Phase A gives every orientation one short sampling pass so each cube has an
+// incumbent; phase B rotates 2M-node slices to the (cube, orientation) with the largest gap
+// to its lower bound, weighted by the marginal score value of one move. Budgets count wasm
+// search nodes, never the clock.
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,7 +15,8 @@ const T0 = DEBUG_ON ? Date.now() : 0;
 const lap = (label) => { if (DEBUG_ON) console.error(label, ((Date.now() - T0) / 1000).toFixed(2) + 's'); };
 
 const GLOBAL_BUDGET = parseInt(process.env.RUBIK_BUDGET ?? '', 10) || 90000000;
-const A_FRAC = parseFloat(process.env.RUBIK_AFRAC ?? '') || 0.12;
+const A_DIR = parseInt(process.env.RUBIK_ADIR ?? '', 10) || 200000;
+const B_SLICE = parseInt(process.env.RUBIK_BSLICE ?? '', 10) || 2000000;
 
 // ---- whole-cube rotations (three axes) ----
 // Each facelet gets a 3D position (x: R+, y: U+, z: F+) and an outward normal, in Kociemba order.
@@ -84,7 +87,13 @@ lap('corner PDB');
 W.initEdgePDB();
 lap('edge PDB');
 const mitmCount = W.initMitm();
-W.setOrderMode(parseInt(process.env.RUBIK_ORDER ?? '', 10) || 0);
+{
+  const CFG = { LEVELCAP: 0, NOISE: 1, ORDER: 2, P2ORDER: 3, PRUNE: 4, FT: 5, LVL: 6, P2SUBCAP: 7, MITMDEPTH: 8, EPOFF: 9, EDGE: 10, FE: 11 };
+  for (const [name, idx] of Object.entries(CFG)) {
+    const v = parseInt(process.env['RUBIK_' + name] ?? '', 10);
+    if (!Number.isNaN(v)) W.setCfg(idx, v);
+  }
+}
 lap('mitm ' + mitmCount);
 DEBUG('wasm memory MB', (W.memory.buffer.byteLength / 1048576).toFixed(0));
 
@@ -105,7 +114,7 @@ for (const id of readdirSync(I).sort()) {
     const bytes = new TextEncoder().encode(rotated);
     mem().set(bytes, W.inPtr());
     W.setCube(slot);
-    const s = { slot, cube, axis, lbMin: W.getLBMin(slot), lbMax: W.getLBMax(slot), nodes: 0, stalledBest: -1 };
+    const s = { slot, cube, axis, lbMin: W.getLBMin(slot), lbMax: W.getLBMax(slot), nodes: 0, dirNodes: [0, 0], stalled: [-1, -1] };
     slots.push(s);
     cube.slotIdx.push(slot);
     if (s.lbMax > cube.globalLB) cube.globalLB = s.lbMax;
@@ -115,40 +124,30 @@ for (const id of readdirSync(I).sort()) {
 lap('parsed');
 
 let usedNodes = 0;
-function runSlot(s, budget) {
+const T_SEARCH0 = DEBUG_ON ? Date.now() : 0;
+function runDirBudget(s, di, budget) {
   const cube = s.cube;
-  const len = W.solve(s.slot, budget, cube.bestLen);
-  const nodes = W.statNodes(s.slot);
-  usedNodes += nodes - s.nodes;
-  s.nodes = nodes;
+  const len = W.solveDir(s.slot, di, budget, cube.bestLen);
+  const dn = W.dirNodes(s.slot, di);
+  usedNodes += dn - s.dirNodes[di];
+  s.dirNodes[di] = dn;
+  s.nodes = s.dirNodes[0] + s.dirNodes[1];
   if (len >= 0 && len < cube.bestLen) {
     const fb = ROT[s.axis].faceBack;
     const raw = mem().slice(W.outPtr(), W.outPtr() + len);
     cube.best = Array.from(raw, (m) => fb[(m / 3) | 0] * 3 + (m % 3));
     cube.bestLen = len;
+    DEBUG('improve', cube.id, len, 'used', usedNodes);
     return true;
   }
   return false;
 }
 
-// Phase A: seed every rotation with small slices until each cube has an incumbent.
+// Phase A: one short sampling pass per orientation (cube x rotation x direction).
 {
-  const aBudget = Math.floor(GLOBAL_BUDGET * A_FRAC);
-  for (const s of slots) runSlot(s, 30000);
-  for (let round = 0; round < 40 && usedNodes < aBudget; round++) {
-    let pending = false;
-    for (const s of slots) {
-      if (usedNodes >= aBudget) break;
-      if (W.isProven(s.slot)) continue;
-      if (s.cube.best !== null && s.nodes > 0) continue;
-      if (s.cube.bestLen <= s.cube.globalLB) continue;
-      pending = true;
-      runSlot(s, 120000);
-    }
-    if (!pending) break;
-  }
+  for (const s of slots) for (let di = 0; di < 2; di++) runDirBudget(s, di, A_DIR);
   for (const cube of cubes) {
-    if (cube.best !== null) continue;
+    if (cube.best !== null || process.env.RUBIK_NOFB) continue;
     const s = slots[cube.slotIdx[0]];
     const len = W.fallback(s.slot);
     s.nodes = W.statNodes(s.slot);
@@ -160,37 +159,53 @@ function runSlot(s, budget) {
 }
 lap('phase A used=' + usedNodes);
 
-// Phase B: concentrate slices on the (cube, rotation) with the largest gap to its lower bound,
-// weighted by the marginal score value of one move at the cube's current length.
+// Phase B: rotate slices to the (cube, orientation) with the largest gap to its lower bound,
+// weighted by the marginal score value of one move at the cube's current length. Orientations
+// whose own best is far from the cube incumbent keep their turn through the gap term; the
+// orientation that produced the incumbent gets a bonus, and spent orientations decay.
 {
-  const B_SLICE = 600000;
   while (usedNodes < GLOBAL_BUDGET) {
-    let pick = null, pickScore = 0;
+    let pick = null, pickDi = 0, pickScore = 0;
     for (const s of slots) {
       const cube = s.cube;
       if (cube.bestLen <= cube.globalLB) continue;
-      if (W.isProven(s.slot)) continue;
-      if (s.stalledBest === cube.bestLen) continue;
-      const gap = cube.bestLen - s.lbMin;
-      if (gap <= 0) continue;
-      let score = (gap * gap) / (cube.bestLen * cube.bestLen * cube.bestLen);
-      score /= 1 + s.nodes / 4000000;
-      if (W.getBestFound(s.slot) === cube.bestLen) score *= 1.5;
-      if (score > pickScore) { pickScore = score; pick = s; }
+      for (let di = 0; di < 2; di++) {
+        if (W.dirProven(s.slot, di)) continue;
+        if (s.stalled[di] === cube.bestLen) continue;
+        const gap = cube.bestLen - W.getDirLB(s.slot, di);
+        if (gap <= 0) continue;
+        let score = (gap * gap) / (cube.bestLen * cube.bestLen * cube.bestLen);
+        score /= 1 + s.dirNodes[di] / 4000000;
+        if (W.dirBestFound(s.slot, di) === cube.bestLen) score *= 1.5;
+        if (score > pickScore) { pickScore = score; pick = s; pickDi = di; }
+      }
     }
     if (!pick) break;
-    const before = pick.nodes;
-    runSlot(pick, Math.min(B_SLICE, GLOBAL_BUDGET - usedNodes));
-    if (pick.nodes === before) pick.stalledBest = pick.cube.bestLen;
+    const before = pick.dirNodes[pickDi];
+    runDirBudget(pick, pickDi, Math.min(B_SLICE, GLOBAL_BUDGET - usedNodes));
+    if (pick.dirNodes[pickDi] === before) pick.stalled[pickDi] = pick.cube.bestLen;
   }
 }
 for (const cube of cubes) {
   DEBUG(cube.id, 'best', cube.bestLen, 'lb', cube.globalLB,
-    'slotNodes', cube.slotIdx.map((i) => slots[i].nodes).join(','),
+    'dirNodes', cube.slotIdx.map((i) => slots[i].dirNodes.join('/')).join(','),
     'endpoints', cube.slotIdx.map((i) => W.statEndpoints(i)).join(','),
-    'proven', cube.slotIdx.map((i) => W.isProven(i)).join(''));
+    'proven', cube.slotIdx.map((i) => W.dirProven(i, 0) + '' + W.dirProven(i, 1)).join(','));
+  if (process.env.RUBIK_LEVELS) {
+    for (const i of cube.slotIdx) for (let di = 0; di < 2; di++) {
+      const rows = [];
+      for (let L1 = 8; L1 <= 16; L1++) rows.push(L1 + ':' + W.levelStat(i, di, L1, 1) + '/' + W.levelStat(i, di, L1, 2) + (W.levelStat(i, di, L1, 0) ? 'd' : ''));
+      DEBUG('levels', cube.id, 'slot' + i, 'dir' + di, rows.join(' '));
+    }
+  }
 }
-DEBUG('usedNodes', usedNodes, 'budget', GLOBAL_BUDGET, 'p1', W.statP1(0), 'p2', W.statP2(0));
+DEBUG('usedNodes', usedNodes, 'budget', GLOBAL_BUDGET, 'p1', W.statP1(0), 'p2', W.statP2(0),
+  'epSeen', W.statEpSeen(0), 'p2calls', W.statP2Calls(0), 'mitm', W.statMitmHit(0) + '/' + W.statMitmLook(0), 'passes', W.statPasses(0));
+if (DEBUG_ON) {
+  const sec = (Date.now() - T_SEARCH0) / 1000;
+  DEBUG('rates searchSec', sec.toFixed(2), 'p1/s', Math.round(W.statP1(0) / sec), 'p2/s', Math.round(W.statP2(0) / sec),
+    'all/s', Math.round((W.statP1(0) + W.statP2(0)) / sec), 'ep/s', Math.round(W.statEpSeen(0) / sec), 'p2calls/s', Math.round(W.statP2Calls(0) / sec));
+}
 lap('search done');
 
 for (const cube of cubes) {
