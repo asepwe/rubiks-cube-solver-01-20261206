@@ -204,14 +204,20 @@ if (process.env.RUBIK_TOTALB) W.setCfg(14, 1);
 function rankDirs(cube) {
   const rows = [];
   for (const i of cube.slotIdx) for (let di = 0; di < 2; di++) {
-    rows.push({ s: slots[i], di, bf: W.dirBestFound(i, di), mb: W.dirMinBound(i, di), ep: W.dirEndpoints(i, di), dn: slots[i].dirNodes[di] });
+    rows.push({ s: slots[i], di, bf: W.dirBestFound(i, di), mb: W.dirMinBound(i, di), ep: W.dirEndpoints(i, di), dn: slots[i].dirNodes[di], lb: W.getDirLB(i, di) });
   }
   if (process.env.RUBIK_RANK === '1') rows.sort((a, b) => (a.bf - b.bf) || (a.mb - b.mb) || (b.ep - a.ep) || (a.dn - b.dn));
   else if (process.env.RUBIK_RANK === '2') rows.sort((a, b) => (a.mb - b.mb) || (b.ep - a.ep) || (a.bf - b.bf) || (a.dn - b.dn));
   else rows.sort((a, b) => (a.mb - b.mb) || (a.bf - b.bf) || (b.ep - a.ep) || (a.dn - b.dn));
   return rows;
 }
-const DEEPFOCUS = process.env.RUBIK_DEEPFOCUS === undefined ? 2 : parseInt(process.env.RUBIK_DEEPFOCUS, 10);
+const DEEPFOCUS = process.env.RUBIK_DEEPFOCUS === undefined ? 3 : parseInt(process.env.RUBIK_DEEPFOCUS, 10);
+function deep11Done(r) {
+  if (!PREMOVE_ON || !r) return true;
+  const deepN = W.pmStat(r.s.slot, r.di, 5);
+  if (deepN === 0) return true;
+  return W.pmStat(r.s.slot, r.di, 11) >= deepN || !!W.pmStat(r.s.slot, r.di, 4);
+}
 function deep12Done(r) {
   if (!PREMOVE_ON || !r) return true;
   const deepN = W.pmStat(r.s.slot, r.di, 5);
@@ -223,13 +229,35 @@ function cubeMinBound(cube) {
   for (const i of cube.slotIdx) for (let di = 0; di < 2; di++) { const v = W.dirMinBound(i, di); if (v < mb) mb = v; }
   return mb;
 }
+function l13Done(row) { return W.dirProven(row.s.slot, row.di) || !!W.levelStat(row.s.slot, row.di, 13, 0); }
+function l14Done(row) { return W.dirProven(row.s.slot, row.di) || !!W.levelStat(row.s.slot, row.di, 14, 0); }
+// Estimated L13 tree size from the completed L12 tree (level trees grow about 12x),
+// or from the completed L11 tree (about 144x); Infinity while both are incomplete.
+function estL13(row) {
+  if (W.levelStat(row.s.slot, row.di, 12, 0)) return W.levelStat(row.s.slot, row.di, 12, 1) * 12;
+  if (W.levelStat(row.s.slot, row.di, 11, 0)) return W.levelStat(row.s.slot, row.di, 11, 1) * 144;
+  return Infinity;
+}
+function b1Pending(r) {
+  for (let k = 0; k < r.length; k++) if (!l13Done(r[k]) && (k < 2 || r[k].mb <= 15 || r[k].ep >= 250 || estL13(r[k]) <= 6000000)) return r[k];
+  return null;
+}
+function b2Pending(r) {
+  for (const row of r) if (l13Done(row) && !l14Done(row) && W.levelStat(row.s.slot, row.di, 13, 1) <= 3500000) return row;
+  return null;
+}
 function concTier(cube) {
   const r = rankDirs(cube);
-  const r1 = r[0], r2 = r[1], r3 = r[2];
-  const l14Done = !r1 || W.dirProven(r1.s.slot, r1.di) || W.levelStat(r1.s.slot, r1.di, 14, 0);
-  const l13Done2 = !r2 || W.dirProven(r2.s.slot, r2.di) || W.levelStat(r2.s.slot, r2.di, 13, 0);
-  const l13Done3 = !r3 || W.dirProven(r3.s.slot, r3.di) || W.levelStat(r3.s.slot, r3.di, 13, 0);
-  return (!l14Done || !l13Done2 || !l13Done3 || !deep12Done(r1)) ? 1 : 2;
+  // L13 completions for cubes still at 19+ come first: they need a phase-2 tail of 5
+  // or less, while an 18-cube needs 4 or less from the same trees, so the 19-cubes'
+  // completions pay off more often per node.
+  if (b1Pending(r)) return cube.bestLen >= 19 ? 1 : 2;
+  if (b2Pending(r) || (r[0] && !deep12Done(r[0])) || (r[0] && !l14Done(r[0]))) return 3;
+  return 4;
+}
+function epYield(cube) {
+  const r = rankDirs(cube);
+  return r[0] ? Math.min(r[0].ep, 2000) : 0;
 }
 function serveCube(cube, sliceBudget) {
   const end = usedNodes + sliceBudget;
@@ -237,17 +265,20 @@ function serveCube(cube, sliceBudget) {
     const before = usedNodes;
     const sub = Math.min(SUB_SLICE, end - usedNodes);
     const r = rankDirs(cube);
-    const r1 = r[0], r2 = r[1], r3 = r[2];
-    const r1L13 = r1 && (W.dirProven(r1.s.slot, r1.di) || W.levelStat(r1.s.slot, r1.di, 13, 0));
-    const r1L14 = r1 && (W.dirProven(r1.s.slot, r1.di) || W.levelStat(r1.s.slot, r1.di, 14, 0));
-    const r2L13 = r2 && (W.dirProven(r2.s.slot, r2.di) || W.levelStat(r2.s.slot, r2.di, 13, 0));
-    const r3L13 = r3 && (W.dirProven(r3.s.slot, r3.di) || W.levelStat(r3.s.slot, r3.di, 13, 0));
-    if (r1 && !r1L13) {
-      runDirBudget(r1.s, r1.di, sub);
-    } else if (r2 && !r2L13) {
-      runDirBudget(r2.s, r2.di, sub);
-    } else if (r3 && !r3L13) {
-      runDirBudget(r3.s, r3.di, sub);
+    const r1 = r[0], r2 = r[1];
+    const r1L14 = r1 && l14Done(r1);
+    const b1 = b1Pending(r);
+    const b2 = b1 ? null : b2Pending(r);
+    if (b1) {
+      // L13 sweep: the top two orientations always complete L13; cheaper orientations
+      // (small estimated L13 tree) complete it too, since their L14 trees stay small
+      // enough to finish later.
+      runDirBudget(b1.s, b1.di, sub);
+    } else if (b2) {
+      // L14 completion where the L13 tree was small: exhaustive L14 in the best
+      // orientation costs 180-260M nodes, but a small-tree orientation finishes its
+      // L14 for roughly twelve times its L13 size.
+      runDirBudget(b2.s, b2.di, sub);
     } else if (r1 && !deep12Done(r1)) {
       // Deep premove searches finish their level 12 before the parent L14 drive: their
       // trees are far smaller and reach endpoints the parent dist1 prune excludes.
@@ -299,7 +330,10 @@ if (CONC_ON) {
       // Strict round-robin inside a tier (served count dominates), marginal score value
       // of one saved move breaks ties: every tier-1 cube progresses its L13/L14 instead
       // of the highest-value cube hogging the budget.
-      const score = (tier === 1 ? 10000000 : 0) - cube.served * 10000 + (gap * gap * 100000) / (len * len * len);
+      // Tier 1 (L13 completions) round-robins strictly; tier 2 (L14 drive) favors cubes
+      // whose best orientation yielded the most L13 endpoints, since low phase-2
+      // endpoints cluster where endpoint yield is high.
+      const score = (tier === 1 ? 15000000 : tier === 2 ? 10000000 : tier === 3 ? 5000000 : 0) - cube.served * 10000 + (gap * gap * 100000) / (len * len * len) + (tier === 3 ? epYield(cube) * 30 : tier <= 2 ? epYield(cube) * 10 + len * 20000 : 0);
       if (score > pickScore) { pickScore = score; pickCube = cube; }
     }
     if (!pickCube) break;
@@ -396,6 +430,9 @@ lap('phase B1 used=' + usedNodes);
 }
 }
 for (const cube of cubes) {
+  if (process.env.RUBIK_DIRS) {
+    for (const row of rankDirs(cube)) DEBUG(' dir', cube.id, 'slot' + row.s.slot + 'd' + row.di, 'lb' + row.lb, 'mb' + row.mb, 'bf' + row.bf, 'ep' + row.ep, 'dn' + row.dn, 'l12n' + W.levelStat(row.s.slot, row.di, 12, 1), 'l13n' + W.levelStat(row.s.slot, row.di, 13, 1), 'l13d' + W.levelStat(row.s.slot, row.di, 13, 0));
+  }
   DEBUG(cube.id, 'best', cube.bestLen, 'lb', cube.globalLB, 'minb', cubeMinBound(cube), 'via pm' + ((cube.bestVia / 100) | 0) + ' L' + (cube.bestVia % 100),
     'dirNodes', cube.slotIdx.map((i) => slots[i].dirNodes.join('/')).join(','),
     'endpoints', cube.slotIdx.map((i) => W.statEndpoints(i)).join(','),

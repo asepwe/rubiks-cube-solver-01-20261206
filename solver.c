@@ -254,6 +254,16 @@ static void buildMoveTables(void){
 
 // ---- pruning tables ----
 static u8 *twistSlice, *flipSlice, *flipTwist, *cornerDistAll, *cornerSlice, *edgeSlice;
+// Abstract phase-1 distances: absTF[twist][flip][dSlice] is the exact distance to the
+// goal in the abstraction that keeps twist and flip exact and collapses slice to its
+// own distance class (existential class transitions keep it a valid lower bound on
+// the true phase-1 distance). It strictly dominates the pair tables whenever every
+// shortest (twist,flip) path leaves the slice coordinate unsolved; absTS/absFS are the
+// symmetric abstractions for the other coordinate pairs.
+static u8 *absTF, *absTS, *absFS;
+static u8 dTwist[2187], dFlip[2048], dSlice[495];
+static int absKS = 0, absKF = 0, absKT = 0;
+static int cfgUseAbs = 0;
 static u8 *lvlBound[17], *ballE3[17], *ballE3u2[17], *fE, *pdbSU1, *pdbSU2;
 // Joint ball bounds: ballTU[rem][twist*1320+u1] is the smallest edge phase-2 bound of
 // any G1 endpoint reachable within rem moves in the (twist, edge-triple) projection.
@@ -303,6 +313,56 @@ static u8 *bfsPair(const u16 *TA, int A, const u16 *TB, int B, int sa, int sb, c
     }
   }
   if(d >= maxD) for(int s = 0; s < N; s++) if(dist[s] == 255) dist[s] = maxD + 1;
+  allocReset(mark);
+  return dist;
+}
+// Exact distance in the abstraction (A exact, B exact, C collapsed to its distance
+// class): BFS from the goal over reverse edges. A predecessor class k of class k2
+// under move m exists when some C state of class k moves into class k2.
+static u8 *bfsAbs(const u16 *TA, int A, const u16 *TB, int B, const u16 *TC, int C, const u8 *dC, int *outK){
+  int K = 0;
+  for(int c = 0; c < C; c++) if(dC[c] + 1 > K) K = dC[c] + 1;
+  *outK = K;
+  // Reverse class transitions: rk[k2*18+m] is a bitmask of predecessor classes.
+  static u32 rk[64 * 18];
+  for(int i = 0; i < K * 18; i++) rk[i] = 0;
+  for(int c = 0; c < C; c++){
+    int k = dC[c];
+    for(int m = 0; m < 18; m++) rk[dC[TC[c * 18 + m]] * 18 + m] |= 1u << k;
+  }
+  // Inverse move tables (moves are permutations of each coordinate).
+  int N = A * B * K;
+  u8 *dist = alloc(N);
+  for(int i = 0; i < N; i++) dist[i] = 255;
+  unsigned char *mark = allocMark();
+  u16 *invA = alloc(A * 18 * 2), *invB = alloc(B * 18 * 2);
+  for(int a = 0; a < A; a++) for(int m = 0; m < 18; m++) invA[TA[a * 18 + m] * 18 + m] = (u16)a;
+  for(int b = 0; b < B; b++) for(int m = 0; m < 18; m++) invB[TB[b * 18 + m] * 18 + m] = (u16)b;
+  u32 *q = alloc(N * 4);
+  int head = 0, tail = 0;
+  dist[0] = 0; q[tail++] = 0;
+  int d = 0;
+  while(head < tail){
+    int levelEnd = tail;
+    d++;
+    while(head < levelEnd){
+      u32 s = q[head++];
+      int k2 = s % K;
+      int ab = s / K;
+      int b2 = ab % B, a2 = ab / B;
+      for(int m = 0; m < 18; m++){
+        u32 mask = rk[k2 * 18 + m];
+        if(!mask) continue;
+        int a = invA[a2 * 18 + m], b = invB[b2 * 18 + m];
+        int base = (a * B + b) * K;
+        for(int k = 0; k < K; k++){
+          if(!(mask & (1u << k))) continue;
+          u32 t = base + k;
+          if(dist[t] == 255){ dist[t] = d; q[tail++] = t; }
+        }
+      }
+    }
+  }
   allocReset(mark);
   return dist;
 }
@@ -409,6 +469,17 @@ static void buildPruning(void){
   twistSlice = bfsPair(twistMove, 2187, sliceMove, 495, 0, 0, ALL18, 18, 99);
   flipSlice = bfsPair(flipMove, 2048, sliceMove, 495, 0, 0, ALL18, 18, 99);
   flipTwist = bfsPair(twistMove, 2187, flipMove, 2048, 0, 0, ALL18, 18, 12);
+  if(cfgUseAbs){
+    u8 *dt = bfsSingle(twistMove, 2187, ALL18, 18);
+    u8 *df = bfsSingle(flipMove, 2048, ALL18, 18);
+    u8 *ds = bfsSingle(sliceMove, 495, ALL18, 18);
+    for(int i = 0; i < 2187; i++) dTwist[i] = dt[i];
+    for(int i = 0; i < 2048; i++) dFlip[i] = df[i];
+    for(int i = 0; i < 495; i++) dSlice[i] = ds[i];
+    absTF = bfsAbs(twistMove, 2187, flipMove, 2048, sliceMove, 495, dSlice, &absKS);
+    absTS = bfsAbs(twistMove, 2187, sliceMove, 495, flipMove, 2048, dFlip, &absKF);
+    absFS = bfsAbs(flipMove, 2048, sliceMove, 495, twistMove, 2187, dTwist, &absKT);
+  }
   cornerDistAll = bfsSingle(cornerMove, 40320, ALL18, 18);
   cornerSlice = bfsPair(cornerMove, 40320, slicePermMove, 24, 0, 0, MOVES2, 10, 99);
   edgeSlice = bfsPair(edgeMove, 40320, slicePermMove, 24, 0, 0, MOVES2, 10, 99);
@@ -816,9 +887,13 @@ static int cfgUseLvl = 1;
 static int cfgP2Subcap = 40000;
 static int cfgMitmDepth = 8;
 static int cfgEndpointOff = 0;
-static int cfgUseEdge = 1;
-static int cfgUseFE = 1;
-static int cfgScoreMode = 0;
+// Stage 6b tuning (practice A/B at 280M nodes): the FE prune and the edge-ball terms
+// of the child bound never bind beyond the dist1 prune plus endpoint lookahead, so
+// they ship off; ordering children by bound first (score mode 1) keeps the same
+// trajectory at a higher node rate (4.04M vs 3.73M phase-1 nodes/s locally).
+static int cfgUseEdge = 0;
+static int cfgUseFE = 0;
+static int cfgScoreMode = 1;
 static int cfgUsePDB = 0;
 static int cfgTotal = 0;
 static int cfgLookahead = 2;
@@ -831,6 +906,11 @@ static int dist1Of(int twist, int flip, int slice){
   int b = twistSlice[twist * 495 + slice];
   int b2 = flipSlice[flip * 495 + slice]; if(b2 > b) b = b2;
   int b3 = flipTwist[twist * 2048 + flip]; if(b3 > b) b = b3;
+  if(cfgUseAbs){
+    int a1 = absTF[(twist * 2048 + flip) * absKS + dSlice[slice]]; if(a1 > b) b = a1;
+    int a2 = absTS[(twist * 495 + slice) * absKF + dFlip[flip]]; if(a2 > b) b = a2;
+    int a3 = absFS[(flip * 495 + slice) * absKT + dTwist[twist]]; if(a3 > b) b = a3;
+  }
   return b;
 }
 
@@ -1966,7 +2046,11 @@ static void genCandidates(Dir *dir){
 // Quick-solve one premove: dive the shortest phase-1 levels of the premoved cube under a
 // small node cap. The level dive's endpoint lookahead steers it to low-bound endpoints;
 // a variable-length total dive was measured worse (no exact endpoint steering). Returns
-// the best total found (99 when the dive found nothing).
+// the best total found (99 when the dive found nothing) and reports the dive's smallest
+// endpoint bound and endpoint count through gQuickTb/gQuickEp: deep-prefix selection
+// ranks by those, since low-bound endpoints cluster under the prefixes whose quick dive
+// already brushed against them.
+static int gQuickTb = 99, gQuickEp = 0;
 static int quickSolve(Dir *parent, const PmCand *cand, u64 nodeCap){
   u64 startClock = nodeClock;
   u8 cp[8], co[8], ep[12], eo[12];
@@ -1990,6 +2074,8 @@ static int quickSolve(Dir *parent, const PmCand *cand, u64 nodeCap){
   p2Subcap = savedSub;
   dir->sp = 0; dir->levelActive = 0; sliceAbort = 0;
   parent->pmNodes += nodeClock - startClock;
+  gQuickTb = dir->minBound;
+  gQuickEp = dir->endpoints;
   return dir->bestFound;
 }
 
@@ -2051,6 +2137,7 @@ __attribute__((export_name("setCfg"))) void setCfg(int idx, int v){
     case 18: cfgPmDeepN = v; break;
     case 19: cfgUseJB = v; break;
     case 20: cfgUseCU = v; break;
+    case 21: cfgUseAbs = v; break;
   }
 }
 __attribute__((export_name("setOrderMode"))) void setOrderMode(int m){ cfgOrder = m; }
@@ -2098,7 +2185,7 @@ __attribute__((export_name("premoveQuick"))) int premoveQuick(int slot, int di, 
   u64 end = nodeClock + (u64)budget;
   genCandidates(dir);
   dir->pmCand = pmCandN;
-  typedef struct { u32 pack; u8 len; u8 key; u8 d1; u8 rankKey; } QRes;
+  typedef struct { u32 pack; u8 len; u8 key; u8 d1; u8 rankKey; u8 tb; u8 epB; } QRes;
   static QRes qres[8192];
   int qn = 0;
   for(int i = 0; i < pmCandN && nodeClock < end; i++){
@@ -2112,10 +2199,13 @@ __attribute__((export_name("premoveQuick"))) int premoveQuick(int slot, int di, 
     if(qt < 99){ dir->pmQuickFound++; if(qt < dir->pmBestQt) dir->pmBestQt = qt; }
     int rk = qt < 99 ? qt * 2 : 200 + cand->key;
     if(rk > 250) rk = 250;
-    qres[qn].pack = cand->pack; qres[qn].len = cand->len; qres[qn].key = cand->key; qres[qn].d1 = cand->d1; qres[qn].rankKey = (u8)rk; qn++;
+    int tb = gQuickTb > 250 ? 250 : gQuickTb;
+    int epB = gQuickEp > 255 ? 255 : gQuickEp;
+    qres[qn].pack = cand->pack; qres[qn].len = cand->len; qres[qn].key = cand->key; qres[qn].d1 = cand->d1; qres[qn].rankKey = (u8)rk; qres[qn].tb = (u8)tb; qres[qn].epB = (u8)epB; qn++;
   }
-  // Counting sort quick results by (rank key, phase-1 part): best quick total first,
-  // then smallest root bound, then smallest phase-1 part. Both passes are stable.
+  // Counting sort quick results by (rank key, endpoint bound, endpoint yield, phase-1
+  // part): best quick total first, then the smallest endpoint bound the dive brushed,
+  // then the most endpoints seen, then smallest phase-1 part. All passes are stable.
   static QRes qsorted[8192];
   int cnt[256];
   for(int i = 0; i < 256; i++) cnt[i] = 0;
@@ -2123,6 +2213,16 @@ __attribute__((export_name("premoveQuick"))) int premoveQuick(int slot, int di, 
   int pos = 0;
   for(int k = 0; k < 256; k++){ int c = cnt[k]; cnt[k] = pos; pos += c; }
   for(int i = 0; i < qn; i++) qsorted[cnt[qres[i].d1]++] = qres[i];
+  for(int i = 0; i < 256; i++) cnt[i] = 0;
+  for(int i = 0; i < qn; i++) cnt[255 - qsorted[i].epB]++;
+  pos = 0;
+  for(int k = 0; k < 256; k++){ int c = cnt[k]; cnt[k] = pos; pos += c; }
+  for(int i = 0; i < qn; i++) qres[cnt[255 - qsorted[i].epB]++] = qsorted[i];
+  for(int i = 0; i < 256; i++) cnt[i] = 0;
+  for(int i = 0; i < qn; i++) cnt[qres[i].tb]++;
+  pos = 0;
+  for(int k = 0; k < 256; k++){ int c = cnt[k]; cnt[k] = pos; pos += c; }
+  for(int i = 0; i < qn; i++) qsorted[cnt[qres[i].tb]++] = qres[i];
   for(int i = 0; i < 256; i++) cnt[i] = 0;
   for(int i = 0; i < qn; i++) cnt[qsorted[i].rankKey]++;
   pos = 0;
@@ -2173,10 +2273,10 @@ __attribute__((export_name("premoveDeep"))) int premoveDeep(int slot, int di, in
       }
       if(nl == 99){ if(dd->retryN == 0) dd->proven = 1; else nl = 17; }
       // Breadth by level, but focus deep levels on the best-ranked prefixes: every
-      // prefix finishes level 10, the best eight finish 11, the best four finish 12.
+      // prefix finishes level 11 (a complete prefix slice of the parent L14 tree),
+      // the best three finish 12.
       int score = nl * 100 + i;
-      if(nl >= 12 && i >= 4) score += 5000;
-      if(nl >= 11 && i >= 8) score += 2500;
+      if(nl >= 12 && i >= 3) score += 5000;
       if(score < pickScore){ pickScore = score; pick = dd; }
     }
     if(!pick){ dir->deepDone = 1; break; }
@@ -2205,6 +2305,11 @@ __attribute__((export_name("pmStat"))) int pmStat(int slot, int di, int which){
     int done12 = 0;
     for(int i = 0; i < dir->deepN; i++) if(dir->deep[i]->proven || dir->deep[i]->levelDone[12]) done12++;
     return done12;
+  }
+  if(which == 11){
+    int done11 = 0;
+    for(int i = 0; i < dir->deepN; i++) if(dir->deep[i]->proven || dir->deep[i]->levelDone[11]) done11++;
+    return done11;
   }
   int best = 99;
   for(int i = 0; i < dir->deepN; i++) if(dir->deep[i]->bestFound < best) best = dir->deep[i]->bestFound;
