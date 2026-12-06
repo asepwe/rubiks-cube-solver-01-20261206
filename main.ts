@@ -18,7 +18,7 @@ const DEBUG = DEBUG_ON ? (...a) => console.error(...a) : () => {};
 const T0 = DEBUG_ON ? Date.now() : 0;
 const lap = (label) => { if (DEBUG_ON) console.error(label, ((Date.now() - T0) / 1000).toFixed(2) + 's'); };
 
-const GLOBAL_BUDGET = parseInt(process.env.RUBIK_BUDGET ?? '', 10) || 225000000;
+const GLOBAL_BUDGET = parseInt(process.env.RUBIK_BUDGET ?? '', 10) || 215000000;
 const ENUM_MODE = process.env.RUBIK_ENUM ?? '3';
 const A_DIR = parseInt(process.env.RUBIK_ADIR ?? '', 10) || 200000;
 const B_SLICE = parseInt(process.env.RUBIK_BSLICE ?? '', 10) || 2000000;
