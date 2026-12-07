@@ -18,13 +18,13 @@ const DEBUG = DEBUG_ON ? (...a) => console.error(...a) : () => {};
 const T0 = DEBUG_ON ? Date.now() : 0;
 const lap = (label) => { if (DEBUG_ON) console.error(label, ((Date.now() - T0) / 1000).toFixed(2) + 's'); };
 
-const GLOBAL_BUDGET = parseInt(process.env.RUBIK_BUDGET ?? '', 10) || 215000000;
-const ENUM_MODE = process.env.RUBIK_ENUM ?? '3';
-const A_DIR = parseInt(process.env.RUBIK_ADIR ?? '', 10) || 200000;
+const GLOBAL_BUDGET = parseInt(process.env.RUBIK_BUDGET ?? '', 10) || 52000000;
+const ENUM_MODE = process.env.RUBIK_ENUM ?? '1';
+const A_DIR = parseInt(process.env.RUBIK_ADIR ?? '', 10) || 100000;
 const B_SLICE = parseInt(process.env.RUBIK_BSLICE ?? '', 10) || 2000000;
 const PREMOVE_ON = process.env.RUBIK_PREMOVE !== '0';
 const CONC_ON = process.env.RUBIK_CONC !== '0';
-const PQ_DIR = parseInt(process.env.RUBIK_PQ ?? '', 10) || 250000;
+const PQ_DIR = parseInt(process.env.RUBIK_PQ ?? '', 10) || 50000;
 const CUBE_SLICE = parseInt(process.env.RUBIK_CSLICE ?? '', 10) || 10000000;
 const SUB_SLICE = parseInt(process.env.RUBIK_SUBSLICE ?? '', 10) || 2000000;
 
@@ -91,7 +91,7 @@ const mem = () => new Uint8Array(W.memory.buffer);
 W.initTables();
 lap('move tables');
 {
-  const CFG = { LEVELCAP: 0, NOISE: 1, ORDER: 2, P2ORDER: 3, PRUNE: 4, FT: 5, LVL: 6, P2SUBCAP: 7, MITMDEPTH: 8, EPOFF: 9, EDGE: 10, FE: 11, SCORE: 12, PDB: 13, TOTAL: 14, LOOK: 15, PMMAX: 16, PQCAP: 17, PDEEPN: 18, JB: 19, CU: 20, ABS: 21, EPENULT: 22, EORDER: 23, ECU: 24, EFT: 25, ENOISE: 26, EPORD: 27, EABS: 28, EPACK: 29, EROW: 30, EABSREM: 31 };
+  const CFG = { LEVELCAP: 0, NOISE: 1, ORDER: 2, P2ORDER: 3, PRUNE: 4, FT: 5, LVL: 6, P2SUBCAP: 7, MITMDEPTH: 8, EPOFF: 9, EDGE: 10, FE: 11, SCORE: 12, PDB: 13, TOTAL: 14, LOOK: 15, PMMAX: 16, PQCAP: 17, PDEEPN: 18, JB: 19, CU: 20, ABS: 21, EPENULT: 22, EORDER: 23, ECU: 24, EFT: 25, ENOISE: 26, EPORD: 27, EABS: 28, EPACK: 29, EROW: 30, EABSREM: 31, ENUMEXACT: 32, EABSMASK: 33, EABSENTRY: 34, EEXACTDEPTH: 35, EXACT1: 36, EXACTDEPTH: 37, SCANBUDGET: 38, EXACTSKIP: 39, SCANGATE: 40, SCANEXIT: 41 };
   for (const [name, idx] of Object.entries(CFG)) {
     const v = parseInt(process.env['RUBIK_' + name] ?? '', 10);
     if (!Number.isNaN(v)) W.setCfg(idx, v);
@@ -398,87 +398,82 @@ function enumSweepCap(L1, capNodes, endBudget, orientRank) {
 const rankBase = (s, di) => [W.dirMinBound(s.slot, di), W.dirBestFound(s.slot, di), -W.dirEndpoints(s.slot, di), s.dirNodes[di]];
 
 if (CONC_ON && ENUM_MODE === '1') {
-// Phase B8 (stage 8): lean exhaustive enumeration sweeps. B8.1 completes L12
-// in each cube's top orientations; B8.2 completes L13 orientation-depth-first
-// (every cube's champion orientation first, 19-cubes before 18-cubes); B8.3
-// finishes remaining L13/L12 work, drives L14 where the L13 tree was small,
-// flushes phase-2 retries after improvements, and runs deep premove searches.
-// Budgets count wasm nodes; sweeps stop early when their work is done.
-const B81_END = Math.floor(GLOBAL_BUDGET * (parseFloat(process.env.RUBIK_B81FRAC ?? '') || 0.30));
-const B82_END = Math.floor(GLOBAL_BUDGET * (parseFloat(process.env.RUBIK_B82FRAC ?? '') || 0.88));
-const L12_TOPK = parseInt(process.env.RUBIK_L12TOPK ?? '', 10) || 3;
-const L14_MAXN = parseInt(process.env.RUBIK_L14MAXN ?? '', 10) || 3000000;
-const CAP12 = parseInt(process.env.RUBIK_CAP12 ?? '', 10) || 400000;
-const CAP13 = parseInt(process.env.RUBIK_CAP13 ?? '', 10) || 2500000;
-const B81B_END = Math.floor(GLOBAL_BUDGET * (parseFloat(process.env.RUBIK_B81BFRAC ?? '') || 0.44));
-enumSweep(11, B81_END, ENUM_SLICE, rankBase, L12_TOPK);
-enumSweepCap(12, CAP12, B81_END, rankBase);
-enumSweepCap(13, CAP13, B81_END, rankBase);
-lap('phase B8.1 used=' + usedNodes);
-enumSweep(12, B81B_END, ENUM_SLICE, rankBase, L12_TOPK);
-enumSweep(13, B82_END, ENUM_SLICE, rankBase);
-lap('phase B8.2 used=' + usedNodes);
-for (const cube of cubes) cube.flushedAt = cube.bestLen;
-while (usedNodes < GLOBAL_BUDGET) {
-  const before = usedNodes;
-  // Flush phase-2 retries for cubes that improved since the last flush.
+// Staged capped sweeps over the lean enumerator. Each stage advances every
+// orientation's level-L1 tree up to a cumulative node cap (19-cubes first,
+// least-progressed orientation first), so improvements surface from partial
+// L14/L15 trees long before any single tree completes. A flush of phase-2
+// retries runs between stages for cubes that improved.
+function flushRetries() {
   for (const cube of cubes) {
-    if (cube.bestLen >= cube.flushedAt) continue;
+    if (cube.bestLen >= (cube.flushedAt ?? 99)) continue;
     cube.flushedAt = cube.bestLen;
     for (const i of cube.slotIdx) for (let di = 0; di < 2; di++) {
       if (usedNodes >= GLOBAL_BUDGET) break;
       runEnum(slots[i], di, 13, Math.min(100000, GLOBAL_BUDGET - usedNodes));
     }
   }
-  if (usedNodes >= GLOBAL_BUDGET) break;
-  // L14 where the L13 tree was small.
-  let pick = null, pickDi = 0, pickKey = null;
-  for (const cube of cubes) {
-    if (cube.bestLen <= cube.globalLB || cube.bestLen <= 14) continue;
-    for (const i of cube.slotIdx) for (let di = 0; di < 2; di++) {
-      if (!lDone(slots[i], di, 13) || lDone(slots[i], di, 14) || W.dirProven(i, di)) continue;
-      const n13 = W.levelStat(i, di, 13, 1);
-      if (n13 > L14_MAXN) continue;
-      const key = [cubeTier(cube), n13];
-      if (!pickKey || keyLess(key, pickKey)) { pickKey = key; pick = slots[i]; pickDi = di; }
+}
+for (const cube of cubes) cube.flushedAt = cube.bestLen;
+// Concentrated level drives with an escalating per-orientation soft cap:
+// finish (or cap) one orientation's tree before moving on, 19-cubes first,
+// smallest previous-level tree first. Escalating caps revisit capped trees
+// only after every orientation had its shallower pass.
+function driveLevel(L1, cap, maxRank = 99, stageBudget = Infinity) {
+  const stageEnd = Math.min(GLOBAL_BUDGET, usedNodes + stageBudget);
+  while (usedNodes < stageEnd) {
+    let pick = null, pickDi = 0, pickKey = null, pickRoom = 0;
+    for (const cube of cubes) {
+      if (cube.bestLen <= cube.globalLB || cube.bestLen <= L1) continue;
+      const rows = [];
+      for (const i of cube.slotIdx) for (let di = 0; di < 2; di++) rows.push({ i, di, r: [W.dirBestFound(i, di), -W.levelStat(i, di, L1 - 1, 0), W.levelStat(i, di, L1 - 1, 1)] });
+      rows.sort((a, b) => keyLess(a.r, b.r) ? -1 : keyLess(b.r, a.r) ? 1 : 0);
+      rows.forEach((row, idx) => { row.idx = idx; });
+      for (const row of rows) {
+        if (maxRank === -1 ? !(row.i === cube.slotIdx[0] && row.di === 0) : row.idx >= maxRank) continue;
+        const i = row.i, di = row.di;
+        if (lDone(slots[i], di, L1) || W.dirProven(i, di)) continue;
+        const ln = W.levelStat(i, di, L1, 1);
+        if (ln >= cap) continue;
+        const key = maxRank === -1
+          ? [W.levelStat(i, di, L1 - 1, 1), -(cube.bestLen - cube.globalLB), ln]
+          : [-(cube.bestLen - cube.globalLB), -W.levelStat(i, di, L1 - 1, 0), W.levelStat(i, di, L1 - 1, 1), ln];
+        if (!pickKey || keyLess(key, pickKey)) { pickKey = key; pick = slots[i]; pickDi = di; pickRoom = cap - ln; }
+      }
     }
+    if (!pick) break;
+    runEnum(pick, pickDi, L1, Math.min(ENUM_SLICE, pickRoom, stageEnd - usedNodes));
   }
-  if (pick) {
-    runEnum(pick, pickDi, 14, Math.min(ENUM_SLICE, GLOBAL_BUDGET - usedNodes));
-  } else {
-    // Continue L13 in chunks, then remaining L12 orientations, then premove.
-    const chunkEnd = Math.min(GLOBAL_BUDGET, usedNodes + 12000000);
-    enumSweep(13, chunkEnd, ENUM_SLICE, rankBase);
-    if (usedNodes < GLOBAL_BUDGET) enumSweep(12, Math.min(GLOBAL_BUDGET, usedNodes + 6000000), ENUM_SLICE, rankBase);
-    if (usedNodes < GLOBAL_BUDGET && PREMOVE_ON) {
-      let pmPick = null, pmDi = 0, pmKey = null;
-      for (const cube of cubes) {
-        if (cube.bestLen <= cube.globalLB) continue;
-        for (const i of cube.slotIdx) for (let di = 0; di < 2; di++) {
-          if (W.pmStat(i, di, 4)) continue;
-          const key = [cubeTier(cube), W.dirMinBound(i, di)];
-          if (!pmKey || keyLess(key, pmKey)) { pmKey = key; pmPick = slots[i]; pmDi = di; }
-        }
+}
+const STAGES = [
+  [13, 600000, 99], [14, 8000000, 2, 24000000], [14, 3000000, 99, 12000000], [13, 1200000, 99, 10000000],
+  [15, 4000000, 2], [14, 8000000, 99], [13, Infinity, 99], [14, 20000000, 99],
+  [15, 12000000, 99], [14, Infinity, 99], [15, Infinity, 99],
+];
+for (const [L1, cap, maxRank, stageBudget] of STAGES) {
+  if (usedNodes >= GLOBAL_BUDGET) break;
+  flushRetries();
+  driveLevel(L1, cap, maxRank, stageBudget);
+  lap('phase stage L' + L1 + 'cap' + cap + 'rank' + maxRank + ' used=' + usedNodes);
+}
+while (usedNodes < GLOBAL_BUDGET) {
+  const before = usedNodes;
+  flushRetries();
+  enumSweep(12, Math.min(GLOBAL_BUDGET, usedNodes + 6000000), ENUM_SLICE, rankBase);
+  if (usedNodes < GLOBAL_BUDGET && PREMOVE_ON) {
+    let pmPick = null, pmDi = 0, pmKey = null;
+    for (const cube of cubes) {
+      if (cube.bestLen <= cube.globalLB) continue;
+      for (const i of cube.slotIdx) for (let di = 0; di < 2; di++) {
+        if (W.pmStat(i, di, 4)) continue;
+        const key = [cubeTier(cube), W.dirMinBound(i, di)];
+        if (!pmKey || keyLess(key, pmKey)) { pmKey = key; pmPick = slots[i]; pmDi = di; }
       }
-      if (pmPick) runPremoveDeep(pmPick, pmDi, Math.min(ENUM_SLICE, GLOBAL_BUDGET - usedNodes));
     }
-    if (usedNodes < GLOBAL_BUDGET) {
-      // Last resort: L14 drive in the smallest-tree orientation left.
-      let l14 = null, l14Di = 0, l14Key = null;
-      for (const cube of cubes) {
-        if (cube.bestLen <= cube.globalLB || cube.bestLen <= 14) continue;
-        for (const i of cube.slotIdx) for (let di = 0; di < 2; di++) {
-          if (!lDone(slots[i], di, 13) || lDone(slots[i], di, 14) || W.dirProven(i, di)) continue;
-          const key = [cubeTier(cube), W.levelStat(i, di, 13, 1)];
-          if (!l14Key || keyLess(key, l14Key)) { l14Key = key; l14 = slots[i]; l14Di = di; }
-        }
-      }
-      if (l14) runEnum(l14, l14Di, 14, Math.min(ENUM_SLICE, GLOBAL_BUDGET - usedNodes));
-    }
+    if (pmPick) runPremoveDeep(pmPick, pmDi, Math.min(ENUM_SLICE, GLOBAL_BUDGET - usedNodes));
   }
   if (usedNodes === before) break;
 }
-lap('phase B8.3 used=' + usedNodes);
+lap('phase stages done used=' + usedNodes);
 } else if (CONC_ON) {
   if (ENUM_MODE === '2' || ENUM_MODE === '3') useEnumDriver = true;
   const SWITCH = ENUM_MODE === '3' ? (parseInt(process.env.RUBIK_SWITCH ?? '', 10) || 150000000) : Infinity;
@@ -678,7 +673,7 @@ for (const cube of cubes) {
   }
 }
 DEBUG('usedNodes', usedNodes, 'budget', GLOBAL_BUDGET, 'p1', W.statP1(0), 'p2', W.statP2(0),
-  'epSeen', W.statEpSeen(0), 'p2calls', W.statP2Calls(0), 'mitm', W.statMitmHit(0) + '/' + W.statMitmLook(0), 'passes', W.statPasses(0));
+  'epSeen', W.statEpSeen(0), 'p2calls', W.statP2Calls(0), 'mitm', W.statMitmHit(0) + '/' + W.statMitmLook(0), 'passes', W.statPasses(0), 'scan', W.statScanCalls(0), W.statScanEvals(0), W.statScanVisits(0), 'gp', W.statGpScans(0), W.statGpEvals(0));
 if (DEBUG_ON) {
   let cand = 0, quick = 0, qimp = 0, qfound = 0, pnodes = 0, bestQt = 99;
   for (const s of slots) for (let di = 0; di < 2; di++) {

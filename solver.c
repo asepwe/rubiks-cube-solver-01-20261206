@@ -143,7 +143,16 @@ static const u8 MOVES2[10] = {0,1,2,4,7,9,10,11,13,16};
 static u8 IN2[18];
 static u8 INV_MOVE[18];
 static u8 NEXT1[7][18], NEXT1N[7], NEXT2[7][10], NEXT2N[7];
-static u8 moveEp[18][12];
+static u8 moveEp[18][16];
+#include <wasm_simd128.h>
+// Permute a 12-byte edge permutation by move m with one vector shuffle.
+// Sources and destinations are padded to 16 bytes; shuffle indices stay
+// below 12, so the padding bytes are never read as data.
+static inline void permEp16(u8 *dst, const u8 *src, int m){
+  v128_t v = wasm_v128_load(src);
+  v128_t idx = wasm_v128_load(moveEp[m]);
+  wasm_v128_store(dst, wasm_i8x16_swizzle(v, idx));
+}
 static u16 *twistMove, *flipMove, *sliceMove, *cornerMove, *edgeMove, *slicePermMove, *urtoulMove, *ubtodfMove;
 static u32 *rankTrans; static u8 *deltaBits;
 static u8 moveDelta[18][12];
@@ -269,7 +278,14 @@ static u8 *twistSlice, *flipSlice, *flipTwist, *cornerDistAll, *cornerSlice, *ed
 static u8 *absTF, *absTS, *absFS;
 static u8 dTwist[2187], dFlip[2048], dSlice[495];
 static int absKS = 0, absKF = 0, absKT = 0;
+static u8 *absTFp; // nibble-packed absTF (values <= 15), half the footprint
+static int tfDist(int twist, int flip, int slice){
+  int p = (twist * 2048 + flip) * absKS + dSlice[slice];
+  if(absTFp) return (absTFp[p >> 1] >> ((p & 1) << 2)) & 15;
+  return absTF[p];
+}
 static int cfgUseAbs = 0;
+static int cfgEnumAbsMask = 7; // abstraction tables built/applied: 1 absTF, 2 absTS, 4 absFS
 static u8 *lvlBound[17], *ballE3[17], *ballE3u2[17], *fE, *pdbSU1, *pdbSU2;
 // Joint ball bounds: ballTU[rem][twist*1320+u1] is the smallest edge phase-2 bound of
 // any G1 endpoint reachable within rem moves in the (twist, edge-triple) projection.
@@ -279,6 +295,45 @@ static u8 *lvlBound[17], *ballE3[17], *ballE3u2[17], *fE, *pdbSU1, *pdbSU2;
 // is free at the remaining depths that matter) while halving the node rate, so they
 // ship disabled; the build and lookup paths stay behind cfgUseJB.
 static int cfgUseJB = 0;
+// Exact phase-1 distance under the 16 UD-axis symmetries: pairDenseOf maps a
+// (twist,flip) pair to its symmetry-class id, pairMaskOf lists the symmetries
+// reaching the canonical pair, transPair/transMask give canonical child
+// classes per move, and exactDist holds nibble distances per (class, slice).
+static int cfgExact1 = 1;
+static int cfgExactDepth = 8;
+static u16 symTwist[16][2187], symFlip[16][2048], symSlice[16][495];
+static u16 symFlipBase[16][2048]; // flip coord with edge orientations permuted only
+static u16 flipDelta[16][495]; // slice-dependent flip correction for axis-swap symmetries
+static u16 twistCanonVal[2187];
+static u16 twistMask[2187];
+static u16 twistDense[2187];
+static int twistRep[2187];
+static int nTwistClass = 0;
+static u8 *exactDist;
+static int exactNDense = 0;
+static int exactLevelCount[17];
+// Canonical orbit id: minimise the twist coordinate over the symmetries,
+// then the (slice-corrected) flip coordinate, then the slice coordinate.
+static int exactOrbitId(int twist, int flip, int slice){
+  int mask = twistMask[twist];
+  int fCanon = 9999;
+  int mm = mask;
+  while(mm){ int s = __builtin_ctz(mm); mm &= mm - 1; int fv = symFlipBase[s][flip] ^ flipDelta[s][slice]; if(fv < fCanon) fCanon = fv; }
+  int slCanon = 999;
+  mm = mask;
+  while(mm){
+    int s = __builtin_ctz(mm); mm &= mm - 1;
+    if((symFlipBase[s][flip] ^ flipDelta[s][slice]) != fCanon) continue;
+    int v = symSlice[s][slice];
+    if(v < slCanon) slCanon = v;
+  }
+  return ((twistDense[twistCanonVal[twist]] * 2048) + fCanon) * 495 + slCanon;
+}
+static int exactDistOf(int twist, int flip, int slice){
+  int id = exactOrbitId(twist, flip, slice);
+  int v = (exactDist[id >> 1] >> ((id & 1) << 2)) & 15;
+  return v == 15 ? cfgExactDepth + 1 : v;
+}
 static u8 *ballTU[17], *ballFU[17], *ballSU1[17], *ballSU2[17];
 // Corner/edge joint total bounds: cuBound1[cp*1320+u1] = min over G1 endpoints E of
 // (phase-1 distance in the (corner, edge-triple) projection + max(corner, edge) phase-2
@@ -293,6 +348,7 @@ static int cfgUseCU = 0;
 static u8 *tsMovePrun, *fsMovePrun;
 static u32 *tsPack; static u16 *fsPack;
 static u8 *ballBestFromC[17], *ballBestFromE[17], *ballBestFromE2[17];
+
 
 static u8 *bfsPair(const u16 *TA, int A, const u16 *TB, int B, int sa, int sb, const u8 *moves, int nm, int maxD){
   int N = A * B;
@@ -470,6 +526,9 @@ static void ballMinSingle(const u16 *T, int size, const u8 *base, int R, u8 **ou
   }
 }
 
+static int cfgEnumRow;
+static int cfgEnumPack;
+static void buildExact1(void);
 static void buildPruning(void){
   static const u8 ALL18[18] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17};
   twistSlice = bfsPair(twistMove, 2187, sliceMove, 495, 0, 0, ALL18, 18, 99);
@@ -482,9 +541,18 @@ static void buildPruning(void){
     for(int i = 0; i < 2187; i++) dTwist[i] = dt[i];
     for(int i = 0; i < 2048; i++) dFlip[i] = df[i];
     for(int i = 0; i < 495; i++) dSlice[i] = ds[i];
-    absTF = bfsAbs(twistMove, 2187, flipMove, 2048, sliceMove, 495, dSlice, &absKS);
-    absTS = bfsAbs(twistMove, 2187, sliceMove, 495, flipMove, 2048, dFlip, &absKF);
-    absFS = bfsAbs(flipMove, 2048, sliceMove, 495, twistMove, 2187, dTwist, &absKT);
+    if(cfgEnumAbsMask & 1){
+      absTF = bfsAbs(twistMove, 2187, flipMove, 2048, sliceMove, 495, dSlice, &absKS);
+      int nTF = 2187 * 2048 * absKS;
+      absTFp = alloc((nTF + 1) / 2);
+      for(int i = 0; i < nTF; i++){
+        int v = absTF[i] > 15 ? 15 : absTF[i];
+        if(i & 1) absTFp[i >> 1] |= (u8)(v << 4);
+        else absTFp[i >> 1] = (u8)v;
+      }
+    }
+    if(cfgEnumAbsMask & 2) absTS = bfsAbs(twistMove, 2187, sliceMove, 495, flipMove, 2048, dFlip, &absKF);
+    if(cfgEnumAbsMask & 4) absFS = bfsAbs(flipMove, 2048, sliceMove, 495, twistMove, 2187, dTwist, &absKT);
   }
   cornerDistAll = bfsSingle(cornerMove, 40320, ALL18, 18);
   cornerSlice = bfsPair(cornerMove, 40320, slicePermMove, 24, 0, 0, MOVES2, 10, 99);
@@ -583,7 +651,9 @@ static void buildPruning(void){
     for(int s = 0; s < 495; s++) for(int u = 0; u < 1320; u++) baseSU2[s * 1320 + u] = s == 0 ? edge3Min2[u] : 255;
     ballMinPair(sliceMove, 495, ubtodfMove, 1320, baseSU2, 16, ballSU2);
   }
+  if(cfgExact1) buildExact1();
   // Combined per-node-row tables: for a fixed node, the 18 move entries sit in one cache line.
+  if(cfgEnumRow){
   tsMovePrun = alloc(2187 * 495 * 18);
   for(int t = 0; t < 2187; t++) for(int sl = 0; sl < 495; sl++){
     int base = (t * 495 + sl) * 18;
@@ -594,7 +664,9 @@ static void buildPruning(void){
     int base = (f * 495 + sl) * 18;
     for(int m = 0; m < 18; m++) fsMovePrun[base + m] = flipSlice[flipMove[f * 18 + m] * 495 + sliceMove[sl * 18 + m]];
   }
+  }
   // Packed child rows: one load per move yields child coordinates and the pair bound.
+  if(cfgEnumPack){
   tsPack = alloc(2187 * 495 * 18 * 4);
   for(int t = 0; t < 2187; t++) for(int sl = 0; sl < 495; sl++){
     int base = (t * 495 + sl) * 18;
@@ -610,6 +682,7 @@ static void buildPruning(void){
       int cf = flipMove[f * 18 + m], cs = sliceMove[sl * 18 + m];
       fsPack[base + m] = (u16)(cf | (flipSlice[cf * 495 + cs] << 11));
     }
+  }
   }
 }
 
@@ -865,6 +938,7 @@ static int recPrefixLen = 0;
 static int effBest(void){ return bestLenRun - recPrefixLen + (recPrefixLen > 0 ? 1 : 0); }
 static int p2Subcap = 40000;
 static u64 statP1 = 0, statP2 = 0, statEpSeen = 0, statP2Calls = 0;
+static u64 statScanCalls = 0, statScanEvals = 0, statGpScans = 0, statGpEvals = 0, statScanVisits = 0;
 static u64 statMitmLook = 0, statMitmHit = 0, statPasses = 0;
 static int p2sub = 0, p2Abort = 0;
 static u8 path1[24], path2[48], p2Tail[32];
@@ -916,20 +990,445 @@ static int cfgEnumNoise = 15; // seeded noise amplitude added to child scores (0
 static int cfgEnumPenultOrder = 1; // 1: order penultimate children by minLb2; 0: prune only (baseline style)
 static int cfgEnumAbs = 0; // strengthen child dist1 with abstraction tables (needs cfgUseAbs tables)
 static int cfgEnumPack = 0; // packed child rows (tsPack/fsPack) instead of separate lookups
-static int cfgEnumRow = 0; // per-node prune rows (tsMovePrun/fsMovePrun) for child bounds
+static int cfgEnumRow = 1; // per-node prune rows (tsMovePrun/fsMovePrun) for child bounds
 static int cfgEnumAbsRem = 0; // apply abstraction bound only when rem1 >= this (0 = always)
+static int cfgEnumAbsEntry = 0;
+static int cfgEnumExact = 2;
+static int cfgEnumExactDepth = 4;
+static int cfgScanBudget = 100000;
+static int cfgExactSkip = 0;
+static int cfgScanGate = 99;
+static int cfgScanExit = 1;
 static int bcBuf[512];
 
+
+static int dist1GtPair(int twist, int flip, int slice, int thr){
+  // Pair-bound-only variant for endpoint scans: a child whose exact distance
+  // exceeds thr has no endpoint thr moves below, and the scan's coordinate
+  // checks reject those paths anyway, so the scan result is unchanged while
+  // the per-node exact lookup disappears.
+  int b = twistSlice[twist * 495 + slice];
+  if(b > thr) return 1;
+  int b2 = flipSlice[flip * 495 + slice]; if(b2 > b) b = b2;
+  if(b > thr) return 1;
+  int b3 = flipTwist[twist * 2048 + flip]; if(b3 > b) b = b3;
+  return b > thr;
+}
+static int dist1GtPair2(int twist, int flip, int slice, int thr){
+  int b = twistSlice[twist * 495 + slice];
+  if(b > thr) return 1;
+  return flipSlice[flip * 495 + slice] > thr;
+}
+static int dist1Gt(int twist, int flip, int slice, int thr){
+  int b = twistSlice[twist * 495 + slice];
+  if(b > thr) return 1;
+  int b2 = flipSlice[flip * 495 + slice]; if(b2 > b) b = b2;
+  if(b > thr) return 1;
+  if(exactDist) return exactDistOf(twist, flip, slice) > thr;
+  int b3 = flipTwist[twist * 2048 + flip]; if(b3 > b) b = b3;
+  return b > thr;
+}
 static int dist1Of(int twist, int flip, int slice){
+  if(exactDist) return exactDistOf(twist, flip, slice);
   int b = twistSlice[twist * 495 + slice];
   int b2 = flipSlice[flip * 495 + slice]; if(b2 > b) b = b2;
   int b3 = flipTwist[twist * 2048 + flip]; if(b3 > b) b = b3;
   if(cfgUseAbs){
-    int a1 = absTF[(twist * 2048 + flip) * absKS + dSlice[slice]]; if(a1 > b) b = a1;
-    int a2 = absTS[(twist * 495 + slice) * absKF + dFlip[flip]]; if(a2 > b) b = a2;
-    int a3 = absFS[(flip * 495 + slice) * absKT + dTwist[twist]]; if(a3 > b) b = a3;
+    if(absTF){ int a1 = tfDist(twist, flip, slice); if(a1 > b) b = a1; }
+    if(absTS){ int a2 = absTS[(twist * 495 + slice) * absKF + dFlip[flip]]; if(a2 > b) b = a2; }
+    if(absFS){ int a3 = absFS[(flip * 495 + slice) * absKT + dTwist[twist]]; if(a3 > b) b = a3; }
   }
   return b;
+}
+
+// ---- UD-axis symmetries and the exact phase-1 distance table ----
+// The 16 signed permutation matrices that map the UD axis to itself act on
+// cubie states by conjugation. Their action on the (twist, flip, slice)
+// coordinates gives symTwist/symFlip/symSlice; canonicalising (twist, flip)
+// under them collapses the 2.2B phase-1 states to about 140M orbits whose
+// exact distances a level BFS fills once at startup.
+static const int CXYZ[8][3] = {{1,1,1},{-1,1,1},{-1,1,-1},{1,1,-1},{1,-1,1},{-1,-1,1},{-1,-1,-1},{1,-1,-1}};
+static const int EXYZ[12][3] = {{1,1,0},{0,1,1},{-1,1,0},{0,1,-1},{1,-1,0},{0,-1,1},{-1,-1,0},{0,-1,-1},{1,0,1},{-1,0,1},{-1,0,-1},{1,0,-1}};
+static int symM[16][5]; // m00,m02,m11,m20,m22
+static int symDet[16];
+static int symBuilt = 0;
+typedef struct { u8 cp[8], co[8], ep[12], eo[12]; } Cubie;
+static void cubieMul(Cubie *dst, const Cubie *t, const Cubie *s){
+  for(int i = 0; i < 8; i++){ dst->cp[i] = s->cp[t->cp[i]]; dst->co[i] = (s->co[t->cp[i]] + t->co[i]) % 3; }
+  for(int i = 0; i < 12; i++){ dst->ep[i] = s->ep[t->ep[i]]; dst->eo[i] = (s->eo[t->ep[i]] + t->eo[i]) & 1; }
+}
+static void cubieInv(Cubie *dst, const Cubie *s){
+  for(int i = 0; i < 8; i++){ dst->cp[s->cp[i]] = i; dst->co[s->cp[i]] = (3 - s->co[i]) % 3; }
+  for(int i = 0; i < 12; i++){ dst->ep[s->ep[i]] = i; dst->eo[s->ep[i]] = s->eo[i]; }
+}
+static void cubieId(Cubie *s){
+  for(int i = 0; i < 8; i++){ s->cp[i] = i; s->co[i] = 0; }
+  for(int i = 0; i < 12; i++){ s->ep[i] = i; s->eo[i] = 0; }
+}
+static void applyMv(const int *M, const int *v, int *o){
+  o[0] = M[0] * v[0] + M[1] * v[2];
+  o[1] = M[2] * v[1];
+  o[2] = M[3] * v[0] + M[4] * v[2];
+}
+static int cornerIdxOf(const int *v){
+  for(int i = 0; i < 8; i++) if(CXYZ[i][0] == v[0] && CXYZ[i][1] == v[1] && CXYZ[i][2] == v[2]) return i;
+  return -1;
+}
+static int edgeIdxOf(const int *v){
+  for(int i = 0; i < 12; i++) if(EXYZ[i][0] == v[0] && EXYZ[i][1] == v[1] && EXYZ[i][2] == v[2]) return i;
+  return -1;
+}
+static void buildSymTables(void){
+  if(symBuilt) return;
+  symBuilt = 1;
+  int si = 0;
+  for(int ys = 0; ys < 2; ys++) for(int swap = 0; swap < 2; swap++) for(int sx = 0; sx < 2; sx++) for(int sz = 0; sz < 2; sz++){
+    int a = swap ? 0 : (sx ? -1 : 1), b = swap ? (sx ? -1 : 1) : 0;
+    int c = swap ? (sz ? -1 : 1) : 0, d = swap ? 0 : (sz ? -1 : 1);
+    symM[si][0] = a; symM[si][1] = b; symM[si][2] = ys ? -1 : 1; symM[si][3] = c; symM[si][4] = d;
+    symDet[si] = symM[si][2] * (a * d - b * c);
+    si++;
+  }
+  // Corner face normals in clockwise order from the UD face, viewed from outside.
+  int fcw[8][3][3];
+  for(int q = 0; q < 8; q++){
+    int x = CXYZ[q][0], y = CXYZ[q][1], z = CXYZ[q][2];
+    fcw[q][0][0] = 0; fcw[q][0][1] = y; fcw[q][0][2] = 0;
+    int xnFirst = (y * x * z > 0);
+    fcw[q][1][0] = xnFirst ? x : 0; fcw[q][1][1] = 0; fcw[q][1][2] = xnFirst ? 0 : z;
+    fcw[q][2][0] = xnFirst ? 0 : x; fcw[q][2][1] = 0; fcw[q][2][2] = xnFirst ? z : 0;
+  }
+  for(si = 0; si < 16; si++){
+    const int *M = symM[si];
+    int Minv[5] = {M[0], M[3], M[2], M[1], M[4]};
+    // Direct geometric relabeling: the cubie at position p moves to sigma(p),
+    // its UD sticker direction maps by M, and its reference sticker is the one
+    // whose color relabels to the image cubie's reference color. (Group
+    // conjugation by a cubie state would not flip orientation digits under
+    // reflections, so the transform is computed from sticker directions.)
+    int sigC[8], sigE[12];
+    for(int q = 0; q < 8; q++){ int o[3]; applyMv(M, CXYZ[q], o); sigC[q] = cornerIdxOf(o); }
+    for(int q = 0; q < 12; q++){ int o[3]; applyMv(M, EXYZ[q], o); sigE[q] = edgeIdxOf(o); }
+    int refN[12][3], othN[12][3];
+    for(int q = 0; q < 12; q++){
+      if(EXYZ[q][1] != 0){ refN[q][0] = 0; refN[q][1] = EXYZ[q][1]; refN[q][2] = 0; }
+      else { refN[q][0] = 0; refN[q][1] = 0; refN[q][2] = EXYZ[q][2]; }
+      if(EXYZ[q][0] != 0){ othN[q][0] = EXYZ[q][0]; othN[q][1] = 0; othN[q][2] = 0; }
+      else { othN[q][0] = 0; othN[q][1] = 0; othN[q][2] = EXYZ[q][2]; }
+    }
+    for(int v = 0; v < 2187; v++){
+      u8 co[8], co2[8];
+      int sum = 0, vv = v;
+      for(int i = 6; i >= 0; i--){ co[i] = vv % 3; vv /= 3; sum += co[i]; }
+      co[7] = (3 - (sum % 3)) % 3;
+      for(int p = 0; p < 8; p++){
+        int dir[3];
+        applyMv(M, fcw[p][co[p]], dir);
+        int pp = sigC[p], dig = 0;
+        for(int k = 0; k < 3; k++) if(fcw[pp][k][0] == dir[0] && fcw[pp][k][1] == dir[1] && fcw[pp][k][2] == dir[2]) dig = k;
+        co2[pp] = dig;
+      }
+      symTwist[si][v] = twistGet(co2);
+    }
+    for(int v = 0; v < 2048; v++){
+      u8 eo[12], eo2[12];
+      int sum = 0;
+      for(int i = 0; i < 11; i++){ eo[i] = (v >> (10 - i)) & 1; sum += eo[i]; }
+      eo[11] = sum & 1;
+      for(int p = 0; p < 12; p++){
+        int pp = sigE[p];
+        int nc[3];
+        applyMv(Minv, refN[pp], nc);
+        const int *refDir = eo[p] ? othN[p] : refN[p];
+        const int *othDir = eo[p] ? refN[p] : othN[p];
+        const int *dirC = (nc[0] == refN[p][0] && nc[1] == refN[p][1] && nc[2] == refN[p][2]) ? refDir : othDir;
+        int dir[3];
+        applyMv(M, dirC, dir);
+        eo2[pp] = (dir[0] == refN[pp][0] && dir[1] == refN[pp][1] && dir[2] == refN[pp][2]) ? 0 : 1;
+      }
+      symFlip[si][v] = flipGet(eo2);
+    }
+    for(int v = 0; v < 495; v++){
+      u8 ep[12], ep2[12];
+      int r = 494 - v, pos[4];
+      for(int k = 4; k >= 1; k--){ int x = k - 1; while(CNK[x + 1][k] <= r) x++; pos[k - 1] = x; r -= CNK[x][k]; }
+      unsigned used = 0;
+      for(int k = 0; k < 4; k++){ ep[pos[k]] = 8 + k; used |= 1u << pos[k]; }
+      int c = 0;
+      for(int i = 0; i < 12; i++) if(!(used & (1u << i))) ep[i] = c++;
+      for(int p = 0; p < 12; p++) ep2[sigE[p]] = sigE[ep[p]];
+      symSlice[si][v] = sliceGet(ep2);
+    }
+    // Flip transform split: permuted orientations plus a slice-dependent
+    // correction. Under an axis-swap symmetry the image cubie's reference
+    // sticker is the old RL sticker for slice cubies and the old UD sticker
+    // for UD cubies, which flips the orientation bit exactly when the cubie
+    // type and the position type disagree.
+    for(int v = 0; v < 2048; v++){
+      u8 eo[12], eo2[12];
+      int sum = 0;
+      for(int i = 0; i < 11; i++){ eo[i] = (v >> (10 - i)) & 1; sum += eo[i]; }
+      eo[11] = sum & 1;
+      for(int p = 0; p < 12; p++) eo2[sigE[p]] = eo[p];
+      symFlipBase[si][v] = flipGet(eo2);
+    }
+    int swapM = (M[1] != 0 || M[3] != 0);
+    for(int v = 0; v < 495; v++){
+      u8 ep[12], eoD[12];
+      int r = 494 - v, pos[4];
+      for(int k = 4; k >= 1; k--){ int x = k - 1; while(CNK[x + 1][k] <= r) x++; pos[k - 1] = x; r -= CNK[x][k]; }
+      unsigned used = 0;
+      for(int k = 0; k < 4; k++){ ep[pos[k]] = 8 + k; used |= 1u << pos[k]; }
+      int c = 0;
+      for(int i = 0; i < 12; i++) if(!(used & (1u << i))) ep[i] = c++;
+      for(int p = 0; p < 12; p++) eoD[sigE[p]] = swapM ? ((ep[p] >= 8) ^ (p >= 8)) : 0;
+      flipDelta[si][v] = flipGet(eoD);
+    }
+  }
+  nTwistClass = 0;
+  for(int t = 0; t < 2187; t++){
+    int best = 9999, mask = 0;
+    for(int s = 0; s < 16; s++){
+      int v = symTwist[s][t];
+      if(v < best){ best = v; mask = 1 << s; }
+      else if(v == best) mask |= 1 << s;
+    }
+    twistCanonVal[t] = (u16)best;
+    twistMask[t] = (u16)mask;
+  }
+  for(int t = 0; t < 2187; t++) if(twistCanonVal[t] == t){ twistDense[t] = (u16)nTwistClass; twistRep[nTwistClass] = t; nTwistClass++; }
+}
+static void buildExact1(void){
+  buildSymTables();
+  exactNDense = nTwistClass;
+  int N = nTwistClass * 2048 * 495;
+  exactDist = alloc((N + 1) / 2);
+  for(int i = 0; i < (N + 1) / 2; i++) exactDist[i] = 0xFF;
+  exactDist[0] = 0xF0; // solved orbit at distance 0
+  unsigned char *mark = allocMark();
+  // Child twist class and achieving mask per (twist class, move).
+  u16 *ttDense = alloc(nTwistClass * 18 * 2);
+  u16 *ttMask = alloc(nTwistClass * 18 * 2);
+  for(int tc = 0; tc < nTwistClass; tc++){
+    int rt = twistRep[tc];
+    for(int m = 0; m < 18; m++){
+      int t2 = twistMove[rt * 18 + m];
+      ttDense[tc * 18 + m] = twistDense[twistCanonVal[t2]];
+      ttMask[tc * 18 + m] = twistMask[t2];
+    }
+  }
+  int rows = nTwistClass * 2048;
+  int words = rows * 8;
+  u64 *front = alloc(words * 8);
+  u64 *nextF = alloc(words * 8);
+  for(int i = 0; i < words; i++){ front[i] = 0; nextF[i] = 0; }
+  front[0] = 1;
+  for(int level = 0; level <= cfgExactDepth; level++){
+    int cnt = 0;
+    int nv = level + 1;
+    for(int tc = 0; tc < nTwistClass; tc++){
+      const u16 *drow = ttDense + tc * 18;
+      const u16 *mrow = ttMask + tc * 18;
+      for(int f = 0; f < 2048; f++){
+        int row = tc * 2048 + f;
+        const u16 *fm = flipMove + f * 18;
+        for(int wi = 0; wi < 8; wi++){
+          u64 word = front[row * 8 + wi];
+          while(word){
+            int bit = __builtin_ctzll(word);
+            word &= word - 1;
+            int sl = wi * 64 + bit;
+            if(sl >= 495) continue;
+            cnt++;
+            if(level == cfgExactDepth) continue;
+            const u16 *sm = sliceMove + sl * 18;
+            for(int m = 0; m < 18; m++){
+              int f2 = fm[m];
+              int sl2 = sm[m];
+              int mask = mrow[m];
+              int fCanon = 9999;
+              int mm = mask;
+              while(mm){ int s = __builtin_ctz(mm); mm &= mm - 1; int fv = symFlipBase[s][f2] ^ flipDelta[s][sl2]; if(fv < fCanon) fCanon = fv; }
+              int slCanon = 999;
+              mm = mask;
+              while(mm){
+                int s = __builtin_ctz(mm); mm &= mm - 1;
+                if((symFlipBase[s][f2] ^ flipDelta[s][sl2]) != fCanon) continue;
+                int v = symSlice[s][sl2];
+                if(v < slCanon) slCanon = v;
+              }
+              int nid = ((drow[m] * 2048) + fCanon) * 495 + slCanon;
+              int nb = exactDist[nid >> 1];
+              int ncur = (nid & 1) ? (nb >> 4) : (nb & 15);
+              if(ncur == 15){
+                exactDist[nid >> 1] = (nid & 1) ? (u8)((nb & 15) | (nv << 4)) : (u8)((nb & 0xF0) | nv);
+                nextF[(drow[m] * 2048 + fCanon) * 8 + (slCanon >> 6)] |= 1ULL << (slCanon & 63);
+              }
+            }
+          }
+        }
+      }
+    }
+    exactLevelCount[level] = cnt;
+    if(cnt == 0) break;
+    u64 *swap = front; front = nextF; nextF = swap;
+    for(int i = 0; i < words; i++) nextF[i] = 0;
+  }
+  allocReset(mark);
+}
+__attribute__((export_name("symCheck"))) int symCheck(int seed){
+  buildSymTables();
+  static const int FN[6][3] = {{0,1,0},{1,0,0},{0,0,1},{0,-1,0},{-1,0,0},{0,0,-1}};
+  u32 rng = (u32)seed * 2654435761u + 12345u;
+  Cubie faceSt[6], moveSt[18];
+  for(int f = 0; f < 6; f++){
+    for(int i = 0; i < 8; i++){ faceSt[f].cp[i] = BCP[f][i]; faceSt[f].co[i] = BCO[f][i]; }
+    for(int i = 0; i < 12; i++){ faceSt[f].ep[i] = BEP[f][i]; faceSt[f].eo[i] = BEO[f][i]; }
+  }
+  for(int m = 0; m < 18; m++){
+    cubieId(&moveSt[m]);
+    Cubie tmp;
+    for(int p = 0; p <= m % 3; p++){ cubieMul(&tmp, &faceSt[m / 3], &moveSt[m]); moveSt[m] = tmp; }
+  }
+  int fcw[8][3][3];
+  for(int q = 0; q < 8; q++){
+    int x = CXYZ[q][0], y = CXYZ[q][1], z = CXYZ[q][2];
+    fcw[q][0][0] = 0; fcw[q][0][1] = y; fcw[q][0][2] = 0;
+    int xnFirst = (y * x * z > 0);
+    fcw[q][1][0] = xnFirst ? x : 0; fcw[q][1][1] = 0; fcw[q][1][2] = xnFirst ? 0 : z;
+    fcw[q][2][0] = xnFirst ? 0 : x; fcw[q][2][1] = 0; fcw[q][2][2] = xnFirst ? z : 0;
+  }
+  int refN[12][3], othN[12][3];
+  for(int q = 0; q < 12; q++){
+    if(EXYZ[q][1] != 0){ refN[q][0] = 0; refN[q][1] = EXYZ[q][1]; refN[q][2] = 0; }
+    else { refN[q][0] = 0; refN[q][1] = 0; refN[q][2] = EXYZ[q][2]; }
+    if(EXYZ[q][0] != 0){ othN[q][0] = EXYZ[q][0]; othN[q][1] = 0; othN[q][2] = 0; }
+    else { othN[q][0] = 0; othN[q][1] = 0; othN[q][2] = EXYZ[q][2]; }
+  }
+  for(int trial = 0; trial < 300; trial++){
+    Cubie s, tmp;
+    cubieId(&s);
+    for(int i = 0; i < 25; i++){
+      rng = rng * 1664525u + 1013904223u;
+      cubieMul(&tmp, &moveSt[(rng >> 16) % 18], &s);
+      s = tmp;
+    }
+    rng = rng * 1664525u + 1013904223u;
+    int m = (rng >> 16) % 18;
+    Cubie sm;
+    cubieMul(&sm, &moveSt[m], &s);
+    for(int si = 0; si < 16; si++){
+      const int *M = symM[si];
+      int Minv[5] = {M[0], M[3], M[2], M[1], M[4]};
+      int sigC[8], sigE[12];
+      for(int q = 0; q < 8; q++){ int o[3]; applyMv(M, CXYZ[q], o); sigC[q] = cornerIdxOf(o); }
+      for(int q = 0; q < 12; q++){ int o[3]; applyMv(M, EXYZ[q], o); sigE[q] = edgeIdxOf(o); }
+      Cubie lhs, rhs, t2;
+      const Cubie *srcs[2] = {&sm, &s};
+      Cubie *dsts[2] = {&lhs, &t2};
+      for(int w = 0; w < 2; w++){
+        const Cubie *src = srcs[w];
+        Cubie *dst = dsts[w];
+        for(int p = 0; p < 8; p++){
+          int pp = sigC[p];
+          dst->cp[pp] = sigC[src->cp[p]];
+          int dir[3];
+          applyMv(M, fcw[p][src->co[p]], dir);
+          int dig = 0;
+          for(int k = 0; k < 3; k++) if(fcw[pp][k][0] == dir[0] && fcw[pp][k][1] == dir[1] && fcw[pp][k][2] == dir[2]) dig = k;
+          dst->co[pp] = dig;
+        }
+        for(int p = 0; p < 12; p++){
+          int pp = sigE[p];
+          int h = src->ep[p];
+          int hp = sigE[h];
+          dst->ep[pp] = hp;
+          int nc[3];
+          applyMv(Minv, refN[hp], nc);
+          const int *refDir = src->eo[p] ? othN[p] : refN[p];
+          const int *othDir = src->eo[p] ? refN[p] : othN[p];
+          const int *dirC = (nc[0] == refN[h][0] && nc[1] == refN[h][1] && nc[2] == refN[h][2]) ? refDir : othDir;
+          int dir[3];
+          applyMv(M, dirC, dir);
+          dst->eo[pp] = (dir[0] == refN[pp][0] && dir[1] == refN[pp][1] && dir[2] == refN[pp][2]) ? 0 : 1;
+        }
+      }
+      int n3[3];
+      applyMv(symM[si], FN[m / 3], n3);
+      int f2 = -1;
+      for(int f = 0; f < 6; f++) if(FN[f][0] == n3[0] && FN[f][1] == n3[1] && FN[f][2] == n3[2]) f2 = f;
+      int p = m % 3 + 1;
+      int p2 = symDet[si] > 0 ? p : 4 - p;
+      cubieMul(&rhs, &moveSt[f2 * 3 + (p2 - 1)], &t2);
+      for(int i = 0; i < 8; i++) if(lhs.cp[i] != rhs.cp[i] || lhs.co[i] != rhs.co[i]) return 1000 + si;
+      for(int i = 0; i < 12; i++) if(lhs.ep[i] != rhs.ep[i] || lhs.eo[i] != rhs.eo[i]) return 2000 + si;
+    }
+  }
+  return 0;
+}
+static int dbgT, dbgF, dbgSl, dbgM, dbgD, dbgDc;
+__attribute__((export_name("exactDbg"))) int exactDbg(int what){
+  if(what == 0) return dbgT;
+  if(what == 1) return dbgF;
+  if(what == 2) return dbgSl;
+  if(what == 3) return dbgM;
+  if(what == 4) return dbgD;
+  if(what == 5) return dbgDc;
+  if(what == 6) return exactOrbitId(dbgT, dbgF, dbgSl);
+  if(what == 7){
+    int s = dbgM;
+    return exactOrbitId(symTwist[s][dbgT], symFlipBase[s][dbgF] ^ flipDelta[s][dbgSl], symSlice[s][dbgSl]);
+  }
+  if(what == 8) return twistCanonVal[dbgT];
+  if(what == 9) return twistMask[dbgT];
+  if(what == 10) return symTwist[dbgM][dbgT];
+  if(what == 11) return twistMask[symTwist[dbgM][dbgT]];
+  if(what == 12) return symFlipBase[7][dbgF] ^ flipDelta[7][dbgSl];
+  if(what == 13){
+    int f2 = symFlipBase[dbgM][dbgF] ^ flipDelta[dbgM][dbgSl];
+    int sl2 = symSlice[dbgM][dbgSl];
+    return symFlipBase[6][f2] ^ flipDelta[6][sl2];
+  }
+  if(what == 14) return symFlipBase[7][dbgF];
+  if(what == 15) return flipDelta[7][dbgSl];
+  if(what == 16){
+    int f2 = symFlipBase[dbgM][dbgF] ^ flipDelta[dbgM][dbgSl];
+    return symFlipBase[6][f2];
+  }
+  if(what == 17) return flipDelta[6][symSlice[dbgM][dbgSl]];
+  if(what == 18) return symSlice[dbgM][dbgSl];
+  if(what == 19) return symFlipBase[dbgM][dbgF];
+  return -1;
+}
+__attribute__((export_name("exactCheck"))) int exactCheck(int seed){
+  if(!exactDist) return -1;
+  u32 rng = (u32)seed * 2654435761u + 999u;
+  for(int trial = 0; trial < 20000; trial++){
+    rng = rng * 1664525u + 1013904223u;
+    int t = (rng >> 8) % 2187;
+    rng = rng * 1664525u + 1013904223u;
+    int f = (rng >> 8) % 2048;
+    rng = rng * 1664525u + 1013904223u;
+    int sl = (rng >> 8) % 495;
+    int d = exactDistOf(t, f, sl);
+    for(int s = 0; s < 16; s++){
+      int t2 = symTwist[s][t], f2 = symFlipBase[s][f] ^ flipDelta[s][sl], sl2 = symSlice[s][sl];
+      if(exactDistOf(t2, f2, sl2) != d){ dbgT = t; dbgF = f; dbgSl = sl; dbgM = s; dbgD = d; dbgDc = exactDistOf(t2, f2, sl2); return 3000 + s; }
+    }
+    int hasStep = (d == 0);
+    for(int m = 0; m < 18; m++){
+      int dc = exactDistOf(twistMove[t * 18 + m], flipMove[f * 18 + m], sliceMove[sl * 18 + m]);
+      if(dc < d - 1){ dbgT = t; dbgF = f; dbgSl = sl; dbgM = m; dbgD = d; dbgDc = dc; return 4000 + m; }
+      if(dc == d - 1) hasStep = 1;
+    }
+    if(!hasStep) return 5000;
+  }
+  return 0;
+}
+__attribute__((export_name("exactStat"))) int exactStat(int what){
+  if(what == 0) return exactNDense;
+  if(what >= 1 && what <= 17) return exactLevelCount[what - 1];
+  return -1;
 }
 
 typedef struct {
@@ -1037,8 +1536,9 @@ struct Dir {
   int lvlEp[17];
   u8 path[17];
   int sTwist[17], sFlip[17], sSlice[17], sCp[17], sU1[17], sU2[17], sEA[17], sEB[17], sLast[17], sLb[17], sIdx[17], sCnt[17];
+  int sDense[17]; // symmetry class of (sTwist,sFlip) when the exact table is on
   int sEpc[17], sSpc[17];
-  u8 epSt[17 * 12];
+  u8 epSt[17 * 12 + 16];
   int cMv[17 * 18], cTw[17 * 18], cFl[17 * 18], cSl[17 * 18], cCp[17 * 18], cU1[17 * 18], cU2[17 * 18], cEA[17 * 18], cEB[17 * 18], cLb[17 * 18], cOrd[17 * 18];
   int cEpc[17 * 18], cSpc[17 * 18];
 };
@@ -1418,9 +1918,8 @@ static void genChildren(Dir *dir, int d){
     int cEpcV = -1, cSpcV = -1;
     if(rem1 == 0 && cfgLookahead >= 1){
       // Endpoint child: exact phase-2 bound from the tracked edge permutation.
-      const u8 *q = moveEp[m];
-      u8 epC[12];
-      for(int i = 0; i < 12; i++) epC[i] = dir->epSt[d * 12 + q[i]];
+      u8 epC[16];
+      permEp16(epC, &dir->epSt[d * 12], m);
       cEpcV = rankEp8(epC); cSpcV = rankSp4(epC);
       int lb2 = cornerSlice[ccp * 24 + cSpcV];
       int lb2e = edgeSlice[cEpcV * 24 + cSpcV]; if(lb2e > lb2) lb2 = lb2e;
@@ -1431,9 +1930,8 @@ static void genChildren(Dir *dir, int d){
       score = lb2 * 8 + lb + (amp ? (noiseTab[(ct * 31 + cf * 17 + cs * 7 + ccp + (seedD >> 4)) & 4095] & amp) : 0);
     } else if(rem1 == 1 && cfgLookahead >= 2){
       // Penultimate child: prune (and optionally order) by the best exact endpoint bound below.
-      const u8 *q = moveEp[m];
-      u8 epC[12];
-      for(int i = 0; i < 12; i++) epC[i] = dir->epSt[d * 12 + q[i]];
+      u8 epC[16];
+      permEp16(epC, &dir->epSt[d * 12], m);
       int minLb2 = 99;
       const u8 *next2 = NEXT1[m / 3];
       int nn2 = NEXT1N[m / 3];
@@ -1442,9 +1940,8 @@ static void genChildren(Dir *dir, int d){
         if(IN2[m2]) continue;
         if(twistMove[ct * 18 + m2] || flipMove[cf * 18 + m2] || sliceMove[cs * 18 + m2]) continue;
         int gcp = cornerMove[ccp * 18 + m2];
-        const u8 *q2 = moveEp[m2];
-        u8 epG[12];
-        for(int i = 0; i < 12; i++) epG[i] = epC[q2[i]];
+        u8 epG[16];
+        permEp16(epG, epC, m2);
         int gepc = rankEp8(epG), gspc = rankSp4(epG);
         int lb2 = cornerSlice[gcp * 24 + gspc];
         int lb2e = edgeSlice[gepc * 24 + gspc]; if(lb2e > lb2) lb2 = lb2e;
@@ -1455,9 +1952,8 @@ static void genChildren(Dir *dir, int d){
     } else if(rem1 == 2 && cfgLookahead >= 4){
       // Grandparent child: prune when no endpoint two moves below has an exact phase-2
       // bound within the cap. The scan exits early on the first endpoint that survives.
-      const u8 *q = moveEp[m];
-      u8 epC[12];
-      for(int i = 0; i < 12; i++) epC[i] = dir->epSt[d * 12 + q[i]];
+      u8 epC[16];
+      permEp16(epC, &dir->epSt[d * 12], m);
       int cap2 = eb - L1 - 1;
       int minLb2 = 99;
       const u8 *next2 = NEXT1[m / 3];
@@ -1465,11 +1961,10 @@ static void genChildren(Dir *dir, int d){
       for(int k2 = 0; k2 < nn2 && minLb2 > cap2; k2++){
         int m2 = next2[k2];
         int ct2 = twistMove[ct * 18 + m2], cf2 = flipMove[cf * 18 + m2], cs2 = sliceMove[cs * 18 + m2];
-        if(dist1Of(ct2, cf2, cs2) > 1) continue;
+        if(dist1GtPair(ct2, cf2, cs2, 1)) continue;
         int ccp2 = cornerMove[ccp * 18 + m2];
-        const u8 *q2 = moveEp[m2];
-        u8 epG[12];
-        for(int i = 0; i < 12; i++) epG[i] = epC[q2[i]];
+        u8 epG[16];
+        permEp16(epG, epC, m2);
         const u8 *next3 = NEXT1[m2 / 3];
         int nn3 = NEXT1N[m2 / 3];
         for(int k3 = 0; k3 < nn3; k3++){
@@ -1477,9 +1972,8 @@ static void genChildren(Dir *dir, int d){
           if(IN2[m3]) continue;
           if(twistMove[ct2 * 18 + m3] || flipMove[cf2 * 18 + m3] || sliceMove[cs2 * 18 + m3]) continue;
           int gcp = cornerMove[ccp2 * 18 + m3];
-          const u8 *q3 = moveEp[m3];
-          u8 epE[12];
-          for(int i = 0; i < 12; i++) epE[i] = epG[q3[i]];
+          u8 epE[16];
+          permEp16(epE, epG, m3);
           int gepc = rankEp8(epE), gspc = rankSp4(epE);
           int lb2 = cornerSlice[gcp * 24 + gspc];
           int lb2e = edgeSlice[gepc * 24 + gspc]; if(lb2e > lb2) lb2 = lb2e;
@@ -1866,6 +2360,185 @@ static void enumStart(Dir *dir, int L1){
   dir->eIdx[0] = -1;
   dir->eSp = 1;
 }
+// Exact phase-2 lower bound for a G1 endpoint from the MITM table: returns the
+// exact phase-2 length (<= cfgMitmDepth) or 99 on a table miss (exact length
+// above the table depth). exact-1 is a safe lower bound on this endpoint's
+// phase-2 contribution (a same-face seam merge can save at most one move, and
+// that merged total is reached through a neighbouring endpoint anyway).
+static u64 *epLbKeys;
+static u8 *epLbVals;
+static int endpointExactLB(int gcp, int gepc, int gspc){
+  // The same G1 endpoint is reached through many phase-1 paths, so cache the
+  // bound by endpoint coordinates. The bound depends only on the endpoint,
+  // never on the search direction, so one table serves the whole run.
+  if(!epLbKeys){
+    epLbKeys = alloc(1 << 17 << 3);
+    epLbVals = alloc(1 << 17);
+    for(int i = 0; i < (1 << 17); i++) epLbKeys[i] = ~(u64)0;
+  }
+  u64 key = ((u64)gcp << 29) | ((u64)gepc << 11) | (u64)gspc;
+  u32 h = (u32)(key * 0x9E3779B97F4A7C15ULL >> 47) & ((1 << 17) - 1);
+  while(epLbKeys[h] != ~(u64)0){
+    if(epLbKeys[h] == key) return epLbVals[h];
+    h = (h + 1) & ((1 << 17) - 1);
+  }
+  statMitmLook++;
+  i64 packed = mitmLookup(gcp, gepc, gspc);
+  int lb;
+  if(packed < 0) lb = 99;
+  else {
+    statMitmHit++;
+    int exact = (int)((u64)packed >> 60);
+    lb = exact > 0 ? exact - 1 : 0;
+  }
+  epLbKeys[h] = key;
+  epLbVals[h] = (u8)lb;
+  return lb;
+}
+static u64 *scanCacheK1, *scanCacheK2;
+static signed char *scanCacheV;
+static int scanCacheLookup(int ct, int cf, int cs, int ccp, u8 *ep, int lastFace, int rem, int cap2, u32 *outH){
+  if(!scanCacheK1){
+    scanCacheK1 = alloc(1 << 21 << 3);
+    scanCacheK2 = alloc(1 << 21 << 3);
+    scanCacheV = alloc(1 << 21);
+    for(int i = 0; i < (1 << 21); i++) scanCacheK1[i] = ~(u64)0;
+  }
+  u64 epP = 0;
+  for(int i = 0; i < 12; i++) epP |= (u64)ep[i] << (4 * i);
+  u64 k2 = ((u64)ct << 40) | ((u64)cf << 29) | ((u64)cs << 20) | ((u64)ccp << 4) | (u64)lastFace;
+  u32 h = (u32)((epP * 0x9E3779B97F4A7C15ULL ^ k2 * 0xC2B2AE3D27D4EB4FULL) >> 43) & ((1 << 21) - 1);
+  *outH = h;
+  if(scanCacheK1[h] == epP && scanCacheK2[h] == (k2 | ((u64)(rem * 16 + cap2) << 52))) return scanCacheV[h];
+  return -2;
+}
+static void scanCacheStore(u32 h, int ct, int cf, int cs, int ccp, u8 *ep, int lastFace, int rem, int cap2, int v){
+  u64 epP = 0;
+  for(int i = 0; i < 12; i++) epP |= (u64)ep[i] << (4 * i);
+  u64 k2 = ((u64)ct << 40) | ((u64)cf << 29) | ((u64)cs << 20) | ((u64)ccp << 4) | (u64)lastFace;
+  scanCacheK1[h] = epP;
+  scanCacheK2[h] = k2 | ((u64)(rem * 16 + cap2) << 52);
+  scanCacheV[h] = (signed char)v;
+}
+static int scanExactRec(int ct, int cf, int cs, int ccp, int cu1, int cu2, u8 *ep, int lastFace, int rem, int thr, int *budget){
+  // Minimum of (k + lb2) over G1 endpoints at k <= rem moves below
+  // (ct,cf,cs,ccp,cu1,cu2,ep), where lb2 is the strengthened phase-2 bound
+  // of the endpoint. An endpoint at k below the child improves the
+  // incumbent iff k + lb2 <= thr (thr = cap2 + rem at the top call), so the
+  // caller prunes exactly when this minimum exceeds thr. Shallow endpoints
+  // (k < rem, including the child itself at k = 0) count: a phase-1 path
+  // ends at its first G1 state, so an endpoint state is terminal here too.
+  // The ball bounds (best endpoint bound reachable within rem moves in the
+  // corner and edge-triple projections) prune whole subtrees before the
+  // recursion and order the children cheapest-first. Returns -1 when the
+  // visit budget runs out with the minimum still above thr (unknown: the
+  // caller must not prune on it).
+  int bound0 = ballBestFromC[rem][ccp];
+  int bE = ballBestFromE[rem][cu1]; if(bE > bound0) bound0 = bE;
+  int bE2 = ballBestFromE2[rem][cu2]; if(bE2 > bound0) bound0 = bE2;
+  if(bound0 > thr) return bound0;
+  if(ct == 0 && cf == 0 && cs == 0){
+    int gspc = rankSp4(ep);
+    int lb2 = cornerSlice[ccp * 24 + gspc];
+    if(lb2 <= thr + 1){
+      int gepc = rankEp8(ep);
+      int lb2e = edgeSlice[gepc * 24 + gspc]; if(lb2e > lb2) lb2 = lb2e;
+      if(lb2 <= thr + 1){
+        statScanEvals++;
+        int exLB = endpointExactLB(ccp, gepc, gspc);
+        if(exLB > lb2) lb2 = exLB;
+      }
+    }
+    return lb2;
+  }
+  int best = 99;
+  const u8 *next = NEXT1[lastFace];
+  int nn = NEXT1N[lastFace];
+  if(rem == 1){
+    int candM[18], candLb[18], candCp[18], candSpc[18], nc = 0;
+    for(int k = 0; k < nn; k++){
+      int m = next[k];
+      if(IN2[m]) continue;
+      if(twistMove[ct * 18 + m] || flipMove[cf * 18 + m] || sliceMove[cs * 18 + m]) continue;
+      int gcp = cornerMove[ccp * 18 + m];
+      u8 epE[16];
+      permEp16(epE, ep, m);
+      int gspc = rankSp4(epE);
+      int lb2 = cornerSlice[gcp * 24 + gspc];
+      if(lb2 <= thr){
+        int gepc = rankEp8(epE);
+        int lb2e = edgeSlice[gepc * 24 + gspc]; if(lb2e > lb2) lb2 = lb2e;
+      }
+      candM[nc] = m; candLb[nc] = lb2; candCp[nc] = gcp; candSpc[nc] = gspc; nc++;
+    }
+    for(int i = 1; i < nc; i++){
+      int lm = candM[i], ll = candLb[i], lc = candCp[i], ls = candSpc[i], j = i - 1;
+      while(j >= 0 && candLb[j] > ll){ candM[j + 1] = candM[j]; candLb[j + 1] = candLb[j]; candCp[j + 1] = candCp[j]; candSpc[j + 1] = candSpc[j]; j--; }
+      candM[j + 1] = lm; candLb[j + 1] = ll; candCp[j + 1] = lc; candSpc[j + 1] = ls;
+    }
+    for(int i = 0; i < nc; i++){
+      int lb2 = candLb[i];
+      if(1 + lb2 >= best) break;
+      if(lb2 <= thr){
+        statScanEvals++;
+        statScanVisits++;
+        if((*budget)-- <= 0) return best <= thr ? best : -1;
+        u8 epE[16];
+        permEp16(epE, ep, candM[i]);
+        int exLB = endpointExactLB(candCp[i], rankEp8(epE), candSpc[i]);
+        if(exLB > lb2) lb2 = exLB;
+      }
+      if(1 + lb2 < best) best = 1 + lb2;
+      if(best <= thr - cfgScanExit) return best;
+    }
+    return best;
+  }
+  const u8 *tsRow = cfgEnumRow ? &tsMovePrun[(ct * 495 + cs) * 18] : 0;
+  const u8 *fsRow = cfgEnumRow ? &fsMovePrun[(cf * 495 + cs) * 18] : 0;
+  const u16 *cm = &cornerMove[ccp * 18];
+  const u16 *u1m = &urtoulMove[cu1 * 18];
+  const u16 *u2m = &ubtodfMove[cu2 * 18];
+  int candM[18], candB[18], candCp[18], candU1[18], candU2[18], candT[18], candF[18], candS[18], nc = 0;
+  for(int k = 0; k < nn; k++){
+    int m = next[k];
+    int nt = twistMove[ct * 18 + m], nf = flipMove[cf * 18 + m], ns = sliceMove[cs * 18 + m];
+    if(tsRow){
+      int b = tsRow[m];
+      if(b > rem - 1) continue;
+      int b2 = fsRow[m]; if(b2 > b) b = b2;
+      if(b > rem - 1) continue;
+      if(flipTwist[nt * 2048 + nf] > rem - 1) continue;
+    } else if(dist1GtPair(nt, nf, ns, rem - 1)) continue;
+    int ncp = cm[m], nu1 = u1m[m], nu2 = u2m[m];
+    int cb = ballBestFromC[rem - 1][ncp];
+    int ce = ballBestFromE[rem - 1][nu1]; if(ce > cb) cb = ce;
+    int ce2 = ballBestFromE2[rem - 1][nu2]; if(ce2 > cb) cb = ce2;
+    if(cb + 1 > thr) continue;
+    candM[nc] = m; candB[nc] = cb; candCp[nc] = ncp; candU1[nc] = nu1; candU2[nc] = nu2;
+    candT[nc] = nt; candF[nc] = nf; candS[nc] = ns; nc++;
+  }
+  for(int i = 1; i < nc; i++){
+    int lm = candM[i], lb = candB[i], lc = candCp[i], l1 = candU1[i], l2 = candU2[i], lt = candT[i], lf = candF[i], ls = candS[i], j = i - 1;
+    while(j >= 0 && candB[j] > lb){
+      candM[j + 1] = candM[j]; candB[j + 1] = candB[j]; candCp[j + 1] = candCp[j]; candU1[j + 1] = candU1[j]; candU2[j + 1] = candU2[j];
+      candT[j + 1] = candT[j]; candF[j + 1] = candF[j]; candS[j + 1] = candS[j]; j--;
+    }
+    candM[j + 1] = lm; candB[j + 1] = lb; candCp[j + 1] = lc; candU1[j + 1] = l1; candU2[j + 1] = l2;
+    candT[j + 1] = lt; candF[j + 1] = lf; candS[j + 1] = ls;
+  }
+  for(int i = 0; i < nc; i++){
+    statScanVisits++;
+    if((*budget)-- <= 0) return best <= thr ? best : -1;
+    if(candB[i] + 1 >= best) break;
+    u8 epN[16];
+    permEp16(epN, ep, candM[i]);
+    int sub = scanExactRec(candT[i], candF[i], candS[i], candCp[i], candU1[i], candU2[i], epN, candM[i] / 3, rem - 1, thr - 1, budget);
+    if(sub < 0) return best <= thr ? best : -1;
+    if(sub + 1 < best) best = sub + 1;
+    if(best <= thr - cfgScanExit) return best;
+  }
+  return best;
+}
 static void enumGenChildren(Dir *dir, int d){
   int L1 = dir->enumL1;
   int eb = effBest();
@@ -1885,10 +2558,52 @@ static void enumGenChildren(Dir *dir, int d){
   u32 seedD = (dir->seedBase ^ (u32)L1 * 40503u) ^ (u32)(d * 0x27D4EB2Fu);
   int scores[18];
   int cnt = 0;
+  int useTF = cfgEnumAbs && cfgUseAbs && absTF && rem1 >= cfgEnumAbsRem;
+  // Two-pass child generation in exact mode: first resolve every child's
+  // coordinates, pair bound and canonical orbit id (all cache-hot loads),
+  // then issue the scattered exact-distance loads back to back so their
+  // latencies overlap instead of serialising behind each child's canon work.
+  int preId[18], preCt[18], preCf[18], preCs[18], preD1[18];
+  if(exactDist){
+    for(int k = 0; k < nn; k++){
+      int m = next[k];
+      int ct, cf, cs, d1c, v;
+      if(cfgEnumRow){
+        d1c = tsRow[m];
+        if(d1c > rem1){ preId[k] = -1; continue; }
+        v = fsRow[m]; if(v > d1c) d1c = v;
+        if(d1c > rem1){ preId[k] = -1; continue; }
+        ct = tm[m]; cf = fm[m]; cs = sm[m];
+      } else {
+        ct = tm[m]; cf = fm[m]; cs = sm[m];
+        d1c = twistSlice[ct * 495 + cs];
+        if(d1c > rem1){ preId[k] = -1; continue; }
+        v = flipSlice[cf * 495 + cs]; if(v > d1c) d1c = v;
+        if(d1c > rem1){ preId[k] = -1; continue; }
+      }
+      preCt[k] = ct; preCf[k] = cf; preCs[k] = cs; preD1[k] = d1c;
+      preId[k] = (cfgExactSkip == 0 || d1c > rem1 - cfgExactSkip) ? exactOrbitId(ct, cf, cs) : -2;
+    }
+  }
   for(int k = 0; k < nn; k++){
     int m = next[k];
     int ct, cf, cs, d1c, v;
-    if(cfgEnumRow){
+    int tfv = -1;
+    if(exactDist){
+      int pid = preId[k];
+      if(pid == -1) continue;
+      ct = preCt[k]; cf = preCf[k]; cs = preCs[k]; d1c = preD1[k];
+      if(pid >= 0){
+        int dv = (exactDist[pid >> 1] >> ((pid & 1) << 2)) & 15;
+        d1c = dv == 15 ? cfgExactDepth + 1 : dv;
+        if(d1c > rem1) continue;
+      }
+    } else if(useTF){
+      tfv = tfDist(tm[m], fm[m], sm[m]);
+      if(tfv > rem1) continue;
+    }
+    if(exactDist){
+    } else if(cfgEnumRow){
       d1c = tsRow[m];
       if(d1c > rem1) continue;
       v = fsRow[m]; if(v > d1c) d1c = v;
@@ -1910,15 +2625,13 @@ static void enumGenChildren(Dir *dir, int d){
       v = flipSlice[cf * 495 + cs]; if(v > d1c) d1c = v;
       if(d1c > rem1) continue;
     }
-    if(cfgEnumAbs && cfgUseAbs && rem1 >= cfgEnumAbsRem){
-      int a1 = absTF[(ct * 2048 + cf) * absKS + dSlice[cs]]; if(a1 > d1c) d1c = a1;
-      if(d1c > rem1) continue;
-      int a2 = absTS[(ct * 495 + cs) * absKF + dFlip[cf]]; if(a2 > d1c) d1c = a2;
-      if(d1c > rem1) continue;
-      int a3 = absFS[(cf * 495 + cs) * absKT + dTwist[ct]]; if(a3 > d1c) d1c = a3;
-      if(d1c > rem1) continue;
+    if(tfv > d1c) d1c = tfv;
+    if(!exactDist && cfgEnumAbs && cfgUseAbs && rem1 >= cfgEnumAbsRem){
+      if(absTF && tfv < 0){ int a1 = tfDist(ct, cf, cs); if(a1 > d1c) d1c = a1; if(d1c > rem1) continue; }
+      if(absTS){ int a2 = absTS[(ct * 495 + cs) * absKF + dFlip[cf]]; if(a2 > d1c) d1c = a2; if(d1c > rem1) continue; }
+      if(absFS){ int a3 = absFS[(cf * 495 + cs) * absKT + dTwist[ct]]; if(a3 > d1c) d1c = a3; if(d1c > rem1) continue; }
     }
-    if(cfgEnumFT == 1 || (cfgEnumFT == 2 && rem1 <= 4)){
+    if(!exactDist && (cfgEnumFT == 1 || (cfgEnumFT == 2 && rem1 <= 4))){
       v = flipTwist[ct * 2048 + cf]; if(v > d1c) d1c = v;
       if(d1c > rem1) continue;
     }
@@ -1932,26 +2645,43 @@ static void enumGenChildren(Dir *dir, int d){
       if(d + 1 + cuBound2[ccp * 1320 + cu2] >= eb) continue;
     }
     int cEpcV = -1, cSpcV = -1;
-    int score = lb * 8 + d1c;
-    if(cfgEnumNoise) score += noiseTab[(ct * 31 + cf * 17 + cs * 7 + ccp + (seedD >> 4)) & 4095] & cfgEnumNoise;
+    int noiseV = cfgEnumNoise ? (noiseTab[(ct * 31 + cf * 17 + cs * 7 + ccp + (seedD >> 4)) & 4095] & cfgEnumNoise) : 0;
+    int score = lb * 8 + d1c + noiseV;
+    int useExact = cfgEnumExact >= 1 && cap2 <= 7;
     if(rem1 == 0){
       if(IN2[m]) continue;
-      const u8 *q = moveEp[m];
-      u8 epC[12];
-      for(int i = 0; i < 12; i++) epC[i] = dir->epSt[d * 12 + q[i]];
+      u8 epC[16];
+      permEp16(epC, &dir->epSt[d * 12], m);
       cEpcV = rankEp8(epC); cSpcV = rankSp4(epC);
       int lb2 = cornerSlice[ccp * 24 + cSpcV];
       int lb2e = edgeSlice[cEpcV * 24 + cSpcV]; if(lb2e > lb2) lb2 = lb2e;
+      if(useExact && lb2 <= cap2 + 1){
+        int exLB = endpointExactLB(ccp, cEpcV, cSpcV);
+        if(exLB > lb2) lb2 = exLB;
+        if(lb2 > cap2) continue;
+      } else if(lb2 > cap2) continue;
       int tb = dir->prefixLen + L1 + lb2 - (dir->prefixLen ? 2 : 0);
       if(tb < dir->minBound) dir->minBound = tb;
       if(dir->parent && tb < dir->parent->minBound) dir->parent->minBound = tb;
-      if(lb2 > cap2) continue;
-      score = lb2 * 8 + lb + (cfgEnumNoise ? (noiseTab[(ct * 31 + cf * 17 + cs * 7 + ccp + (seedD >> 4)) & 4095] & cfgEnumNoise) : 0);
+      score = lb2 * 8 + lb + noiseV;
     } else if(rem1 == 1 && cfgEnumPenult){
-      const u8 *q = moveEp[m];
-      u8 epC[12];
-      for(int i = 0; i < 12; i++) epC[i] = dir->epSt[d * 12 + q[i]];
+      u8 epC[16];
+      permEp16(epC, &dir->epSt[d * 12], m);
       int minLb2 = 99;
+      if(ct == 0 && cf == 0 && cs == 0){
+        int gspc = rankSp4(epC);
+        int lb2 = cornerSlice[ccp * 24 + gspc];
+        if(lb2 <= cap2 + 1){
+          int gepc = rankEp8(epC);
+          int lb2e = edgeSlice[gepc * 24 + gspc]; if(lb2e > lb2) lb2 = lb2e;
+          if(useExact && lb2 <= cap2 + 1){
+            int exLB = endpointExactLB(ccp, gepc, gspc);
+            if(exLB > lb2) lb2 = exLB;
+          }
+        }
+        if(lb2 > cap2 + 1) continue;
+        score = lb2 * 8 + lb + noiseV;
+      } else {
       const u8 *next2 = NEXT1[m / 3];
       int nn2 = NEXT1N[m / 3];
       for(int k2 = 0; k2 < nn2; k2++){
@@ -1959,20 +2689,112 @@ static void enumGenChildren(Dir *dir, int d){
         if(IN2[m2]) continue;
         if(twistMove[ct * 18 + m2] || flipMove[cf * 18 + m2] || sliceMove[cs * 18 + m2]) continue;
         int gcp = cornerMove[ccp * 18 + m2];
-        const u8 *q2 = moveEp[m2];
-        u8 epG[12];
-        for(int i = 0; i < 12; i++) epG[i] = epC[q2[i]];
+        u8 epG[16];
+        permEp16(epG, epC, m2);
         int gspc = rankSp4(epG);
         int lb2 = cornerSlice[gcp * 24 + gspc];
-        if(lb2 <= cap2){
+        if(lb2 <= cap2 + 1){
           int gepc = rankEp8(epG);
           int lb2e = edgeSlice[gepc * 24 + gspc]; if(lb2e > lb2) lb2 = lb2e;
+          if(useExact && lb2 <= cap2 + 1){
+            int exLB = endpointExactLB(gcp, gepc, gspc);
+            if(exLB > lb2) lb2 = exLB;
+          }
         }
         if(lb2 < minLb2) minLb2 = lb2;
         if(minLb2 <= cap2) break;
       }
       if(minLb2 > cap2) continue;
-      if(cfgEnumPenultOrder) score = minLb2 * 8 + lb + (cfgEnumNoise ? (noiseTab[(ct * 31 + cf * 17 + cs * 7 + ccp + (seedD >> 4)) & 4095] & cfgEnumNoise) : 0);
+      if(cfgEnumPenultOrder) score = minLb2 * 8 + lb + noiseV;
+      }
+    } else if(rem1 == 2 && cfgEnumExact >= 2 && cap2 <= 7){
+      statGpScans++;
+      // Grandparent scan: keep this child only when some endpoint two moves
+      // below has an exact phase-2 bound within the cap. The scan exits on
+      // the first surviving endpoint; subtrees whose endpoints all miss the
+      // MITM table (exact phase 2 above its depth) are pruned whole.
+      u8 epC[16];
+      permEp16(epC, &dir->epSt[d * 12], m);
+      int minLb2 = 99;
+      if(ct == 0 && cf == 0 && cs == 0){
+        // The child itself is a G1 endpoint: it improves the incumbent iff
+        // its phase-2 bound fits the remaining total budget.
+        int gspc = rankSp4(epC);
+        int lb2 = cornerSlice[ccp * 24 + gspc];
+        if(lb2 <= cap2 + 2){
+          int gepc = rankEp8(epC);
+          int lb2e = edgeSlice[gepc * 24 + gspc]; if(lb2e > lb2) lb2 = lb2e;
+          if(lb2 <= cap2 + 2){
+            int exLB = endpointExactLB(ccp, gepc, gspc);
+            if(exLB > lb2) lb2 = exLB;
+          }
+        }
+        if(lb2 > cap2 + 2) continue;
+        score = lb2 * 8 + lb + noiseV;
+      } else {
+      const u8 *next2 = NEXT1[m / 3];
+      int nn2 = NEXT1N[m / 3];
+      for(int k2 = 0; k2 < nn2 && minLb2 > cap2; k2++){
+        int m2 = next2[k2];
+        int ct2 = twistMove[ct * 18 + m2], cf2 = flipMove[cf * 18 + m2], cs2 = sliceMove[cs * 18 + m2];
+        if(dist1GtPair(ct2, cf2, cs2, 1)) continue;
+        int ccp2 = cornerMove[ccp * 18 + m2];
+        u8 epG[16];
+        permEp16(epG, epC, m2);
+        if(ct2 == 0 && cf2 == 0 && cs2 == 0){
+          // Endpoint one move below the child (depth L1-1): it improves the
+          // incumbent iff 1 + lb2 <= cap2 + 2.
+          int gspc = rankSp4(epG);
+          int lb2 = cornerSlice[ccp2 * 24 + gspc];
+          if(lb2 <= cap2 + 1){
+            int gepc = rankEp8(epG);
+            int lb2e = edgeSlice[gepc * 24 + gspc]; if(lb2e > lb2) lb2 = lb2e;
+            if(lb2 <= cap2 + 1){
+              int exLB = endpointExactLB(ccp2, gepc, gspc);
+              if(exLB > lb2) lb2 = exLB;
+            }
+          }
+          if(lb2 - 1 < minLb2) minLb2 = lb2 - 1;
+          if(minLb2 <= cap2) break;
+          continue;
+        }
+        const u8 *next3 = NEXT1[m2 / 3];
+        int nn3 = NEXT1N[m2 / 3];
+        for(int k3 = 0; k3 < nn3; k3++){
+          int m3 = next3[k3];
+          if(IN2[m3]) continue;
+          if(twistMove[ct2 * 18 + m3] || flipMove[cf2 * 18 + m3] || sliceMove[cs2 * 18 + m3]) continue;
+          int gcp = cornerMove[ccp2 * 18 + m3];
+          u8 epE[16];
+          permEp16(epE, epG, m3);
+          int gspc = rankSp4(epE);
+          int lb2 = cornerSlice[gcp * 24 + gspc];
+          if(lb2 > cap2 + 1) continue;
+          int gepc = rankEp8(epE);
+          int lb2e = edgeSlice[gepc * 24 + gspc]; if(lb2e > lb2) lb2 = lb2e;
+          if(lb2 > cap2 + 1) continue;
+          statGpEvals++;
+          int exLB = endpointExactLB(gcp, gepc, gspc);
+          if(exLB > lb2) lb2 = exLB;
+          if(lb2 < minLb2) minLb2 = lb2;
+          if(minLb2 <= cap2) break;
+        }
+      }
+      if(minLb2 > cap2) continue;
+      score = minLb2 * 8 + lb + noiseV;
+      }
+    } else if(rem1 >= 3 && rem1 <= cfgEnumExactDepth && cap2 <= 7 && lb >= cap2 - cfgScanGate){
+      // Deeper exact ordering: scan the endpoints rem1 moves below this child
+      // and order by their minimum strengthened phase-2 bound, so the dive
+      // reaches low phase-2 endpoints early in a partial L14/L15 drive. The
+      // scan is budget-capped; an exhausted scan never prunes.
+      u8 epC[16];
+      permEp16(epC, &dir->epSt[d * 12], m);
+      int budget = cfgScanBudget;
+      statScanCalls++;
+      int minLb2 = scanExactRec(ct, cf, cs, ccp, u1m[m], u2m[m], epC, m / 3, rem1, cap2 + rem1, &budget);
+      if(minLb2 > cap2 + rem1) continue;
+      score = (minLb2 < 0 ? cap2 + rem1 : minLb2) * 8 + lb + noiseV;
     }
     int j = b + cnt;
     dir->cMv[j] = m; dir->cTw[j] = ct; dir->cFl[j] = cf; dir->cSl[j] = cs; dir->cCp[j] = ccp;
@@ -2015,7 +2837,15 @@ static void runEnumSlice(Dir *dir){
         continue;
       }
       if(L1 + dir->sLb[d] >= effBest()){ dir->eSp--; continue; }
-      if(cfgEnumFT != 1 && cfgEnumFT != 3 && flipTwist[dir->sTwist[d] * 2048 + dir->sFlip[d]] > rem){ dir->eSp--; continue; }
+      if(!exactDist && cfgEnumFT != 1 && cfgEnumFT != 3 && flipTwist[dir->sTwist[d] * 2048 + dir->sFlip[d]] > rem){ dir->eSp--; continue; }
+      if(cfgEnumAbsEntry && cfgUseAbs){
+        int tw = dir->sTwist[d], fl = dir->sFlip[d], sl = dir->sSlice[d];
+        int ad = 0;
+        if(absTF){ int a1 = tfDist(tw, fl, sl); if(a1 > ad) ad = a1; }
+        if(ad <= rem && absTS){ int a2 = absTS[(tw * 495 + sl) * absKF + dFlip[fl]]; if(a2 > ad) ad = a2; }
+        if(ad <= rem && absFS){ int a3 = absFS[(fl * 495 + sl) * absKT + dTwist[tw]]; if(a3 > ad) ad = a3; }
+        if(ad > rem){ dir->eSp--; continue; }
+      }
       enumGenChildren(dir, d);
       if(dir->sCnt[d] == 0) dir->eSp--;
       continue;
@@ -2366,6 +3196,16 @@ __attribute__((export_name("setCfg"))) void setCfg(int idx, int v){
     case 29: cfgEnumPack = v; break;
     case 30: cfgEnumRow = v; break;
     case 31: cfgEnumAbsRem = v; break;
+    case 32: cfgEnumExact = v; break;
+    case 33: cfgEnumAbsMask = v; break;
+    case 34: cfgEnumAbsEntry = v; break;
+    case 35: cfgEnumExactDepth = v; break;
+    case 36: cfgExact1 = v; break;
+    case 37: cfgExactDepth = v; break;
+    case 38: cfgScanBudget = v; break;
+    case 39: cfgExactSkip = v; break;
+    case 40: cfgScanGate = v; break;
+    case 41: cfgScanExit = v; break;
   }
 }
 __attribute__((export_name("setOrderMode"))) void setOrderMode(int m){ cfgOrder = m; }
@@ -2377,6 +3217,11 @@ __attribute__((export_name("dirMinBound"))) int dirMinBound(int slot, int di){ r
 __attribute__((export_name("statEpSeen"))) int statEpSeenE(int slot){ (void)slot; return (int)statEpSeen; }
 __attribute__((export_name("statP2Calls"))) int statP2CallsE(int slot){ (void)slot; return (int)statP2Calls; }
 __attribute__((export_name("statMitmLook"))) int statMitmLookE(int slot){ (void)slot; return (int)statMitmLook; }
+__attribute__((export_name("statScanCalls"))) int statScanCallsE(int slot){ (void)slot; return (int)statScanCalls; }
+__attribute__((export_name("statScanEvals"))) int statScanEvalsE(int slot){ (void)slot; return (int)statScanEvals; }
+__attribute__((export_name("statGpScans"))) int statGpScansE(int slot){ (void)slot; return (int)statGpScans; }
+__attribute__((export_name("statGpEvals"))) int statGpEvalsE(int slot){ (void)slot; return (int)statGpEvals; }
+__attribute__((export_name("statScanVisits"))) int statScanVisitsE(int slot){ (void)slot; return (int)statScanVisits; }
 __attribute__((export_name("statMitmHit"))) int statMitmHitE(int slot){ (void)slot; return (int)statMitmHit; }
 __attribute__((export_name("statPasses"))) int statPassesE(int slot){ (void)slot; return (int)statPasses; }
 __attribute__((export_name("getBestFound"))) int getBestFound(int slot){
